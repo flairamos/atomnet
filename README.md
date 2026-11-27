@@ -16,10 +16,10 @@
 |---|---|
 | 线协议（头、注册、查找、会话、数据） | 完成 |
 | 中继：DTLS、注册验签、在线表、路由钉住、转发、限速 | 完成（M1） |
+| 客户端核心：身份、DTLS、Noise IK、会话、文字、CLI | 完成（M2） |
 | 中继联邦：拓扑同步、多跳查找、防环防投毒 | 设计完成，未实现（M3） |
-| 客户端核心：身份、会话、Noise IK、文字 | 未开始（M2） |
-| 文件（接收方拉块）、音视频（RTP 透传） | 未开始（M4/M5） |
-| Windows / Android 界面 | 未开始（M6） |
+| 文件（接收方拉块）、音视频（RTP 透传） | 未实现（M4/M5） |
+| Windows / Android 界面 | 未实现（M6） |
 
 ## 快速开始（中继）
 
@@ -71,11 +71,27 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 
 ## 文档
 
+- [docs/usage.md](docs/usage.md)：**使用手册**（部署中继、配置客户端、双机互通、排障）
+- [docs/architecture.md](docs/architecture.md)：**架构与实现**（分层、代码地图、一次通信的完整路径、并发与密码学细节）
 - [docs/design.md](docs/design.md)：产品边界、分层、已知限制
 - [docs/protocol.md](docs/protocol.md)：线协议（头、消息、流程、大小预算）
 - [docs/federation.md](docs/federation.md)：拓扑同步与在线目录（M3 设计）
 - [docs/crypto.md](docs/crypto.md)：DTLS、Noise IK、密钥管理、威胁模型
 - [docs/legal.md](docs/legal.md)：许可证、免责、出口管制
+
+## 客户端（命令行）
+
+```sh
+go build -o bin/atomnet-cli ./cmd/atomnet-cli
+
+./bin/atomnet-cli init                      # 生成身份，打印 contact
+./bin/atomnet-cli relay <host:port> <指纹>   # 配置中继
+./bin/atomnet-cli add <对方 contact> bob     # 保存联系人
+./bin/atomnet-cli listen                    # 接收
+./bin/atomnet-cli send bob "hello"          # 发送
+```
+
+完整流程与排障见 [docs/usage.md](docs/usage.md)。
 
 ## 设计要点
 

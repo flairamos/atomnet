@@ -93,8 +93,11 @@ nonce  [8]
 ### 4.6 OPEN
 
 ```
-target [16]
-body   [...]     第一段 Noise IK 报文，中继不解析
+from    [16]     发起方 device_id
+ed_pub  [32]     发起方 Ed25519 公钥
+target  [16]     接收方 device_id
+sig     [64]     Ed25519( from ‖ ed_pub ‖ target ‖ body )
+body    [...]    第一段 Noise IK 报文，中继不解析
 ```
 
 中继行为：
@@ -103,7 +106,13 @@ body   [...]     第一段 Noise IK 报文，中继不解析
 - 若已有该 `id` 的路由：按路由转发；
 - 否则丢弃。
 
-接收方看到 `OPEN` 后检查本地黑名单：命中则回 `REJECT`（或静默丢弃），否则回 `OPEN_ACK`。
+接收方必须校验（中继不可信，不能由它决定"谁在呼叫"）：
+
+1. `target == 自己的 device_id`；
+2. `blake2b256(ed_pub)[:16] == from`；
+3. `sig` 有效。
+
+任一失败即静默丢弃。校验通过后进入 Noise IK responder 握手，检查本地黑名单：命中则回 `REJECT`（或静默丢弃），否则回 `OPEN_ACK`。
 
 ### 4.7 OPEN_ACK
 

@@ -1,0 +1,349 @@
+# 使用手册
+
+本文覆盖：构建、部署中继、配置客户端、两台机器互发消息、常见故障排查。
+
+当前可用的是命令行客户端 `atomnet-cli`；Windows / Android 图形界面尚未实现。
+
+---
+
+## 1. 环境要求
+
+- Go 1.27 及以上（构建用）
+- 中继：一台有公网 IPv4 的机器，开放一个 UDP 端口
+- 客户端：能访问中继的 Windows / Linux / macOS 机器
+
+---
+
+## 2. 构建
+
+```sh
+git clone <repo>
+cd atomnet
+go build -o bin/relayd ./relayd/cmd/relayd
+go build -o bin/atomnet-cli ./cmd/atomnet-cli
+go test ./...
+```
+
+Windows 下二进制为 `relayd.exe` / `atomnet-cli.exe`。
+
+---
+
+## 3. 部署中继
+
+### 3.1 首次启动
+
+```sh
+./bin/relayd -listen 0.0.0.0:4433
+```
+
+首次启动会在当前目录生成 `relay.crt` / `relay.key`，并打印指纹：
+
+```
+level=INFO msg="generated relay certificate" path=relay.crt fingerprint=5F:6C:39:96:...:43:B5
+level=INFO msg="relay listening" addr=0.0.0.0:4433
+```
+
+**把这个指纹抄下来。** 客户端和上游对等体靠它确认"连的是不是你的中继"。没有指纹，任何人搭一台假中继都能收走你的元数据。
+
+再次启动会复用已有证书，指纹不变。删除证书文件等于换身份，所有客户端都要改配置。
+
+### 3.2 配置文件
+
+复制示例：
+
+```sh
+cp relayd.example.json relayd.json
+```
+
+```json
+{
+  "listen": "0.0.0.0:4433",
+  "cert_file": "relay.crt",
+  "key_file": "relay.key",
+  "peers": [],
+  "limits": {
+    "register_ttl_seconds": 30,
+    "route_ttl_seconds": 60,
+    "idle_timeout_seconds": 45,
+    "max_conns_per_ip": 8,
+    "max_conns_total": 10000,
+    "handshake_per_second_per_ip": 2,
+    "handshake_burst_per_ip": 4,
+    "packets_per_second_per_ip": 500,
+    "packets_burst_per_ip": 1000
+  }
+}
+```
+
+启动：
+
+```sh
+./bin/relayd -config relayd.json
+```
+
+参数：
+
+| 参数 | 说明 |
+|---|---|
+| `-config` | 配置文件路径，默认 `relayd.json`；不存在时用内置默认值 |
+| `-listen` | 覆盖配置里的监听地址 |
+| `-debug` | 输出调试日志（会打印 `device_id`，生产环境不要开） |
+
+`peers` 目前只做解析与校验，跨中继转发在 M3 实现。
+
+### 3.3 防火墙
+
+只需要放行 UDP：
+
+```sh
+ufw allow 4433/udp
+```
+
+云厂商的安全组同样要放行 UDP 4433。**UDP 没有握手，放行失败的表现是客户端一直超时**，不是连接被拒绝。
+
+### 3.4 以 systemd 运行
+
+```ini
+# /etc/systemd/system/atomnet-relay.service
+[Unit]
+Description=atomnet relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=atomnet
+WorkingDirectory=/var/lib/atomnet
+ExecStart=/usr/local/bin/relayd -config /etc/atomnet/relayd.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+LimitCORE=0
+ReadWritePaths=/var/lib/atomnet
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now atomnet-relay
+journalctl -u atomnet-relay -f
+```
+
+`/var/lib/atomnet` 存放 `relay.crt` / `relay.key`，属主必须是运行用户，私钥权限 0600。
+
+Windows 可以用 `nssm` 或 `sc.exe create` 把 `relayd.exe` 注册为服务，工作目录指向存放证书的目录。
+
+### 3.5 中继的资源占用
+
+- 每连接约一个 goroutine + 一个 DTLS 会话。
+- 在线表、路由表、限速桶全部在内存，条目数受 `max_conns_total` 约束。
+- **不写任何会话数据到磁盘**；只有证书/私钥文件。
+- 建议关闭 core dump（`LimitCORE=0`），避免崩溃时把内存写到盘上。
+
+---
+
+## 4. 客户端
+
+### 4.1 数据目录
+
+默认位置：
+
+| 平台 | 路径 |
+|---|---|
+| Windows | `%AppData%\atomnet` |
+| Linux | `~/.config/atomnet` |
+| macOS | `~/Library/Application Support/atomnet` |
+
+可以用 `ATOMNET_HOME` 覆盖，便于多身份测试：
+
+```sh
+export ATOMNET_HOME=/tmp/alice
+```
+
+目录里有两个文件：
+
+| 文件 | 内容 |
+|---|---|
+| `identity.json` | Ed25519 + X25519 私钥，权限 0600 |
+| `config.json` | 中继地址、指纹、联系人 |
+
+### 4.2 生成身份
+
+```sh
+atomnet-cli init
+```
+
+```
+new identity created at /home/alice/.config/atomnet/identity.json
+device id : UKJNR-4RE3G-YLHJE-JIODA-WRRUX-IUSMG
+contact   : atomnet:NZUXG...（很长）
+```
+
+- `device id` 是给人看的短标识。
+- `contact` 是完整联系人卡片，包含 Ed25519 与 X25519 公钥，**发给对方才能通信**。
+- 私钥只在本机。重装/删除数据目录 = 新身份，旧联系人无法再找到你。
+
+查看：
+
+```sh
+atomnet-cli whoami
+```
+
+### 4.3 配置中继
+
+```sh
+atomnet-cli relay relay.example.com:4433 5F:6C:39:96:...:43:B5
+```
+
+指纹必须与中继启动日志完全一致。不一致时客户端会直接握手失败，不会"先连上再说"。
+
+### 4.4 添加联系人
+
+把对方给你的 `atomnet:...` 整串复制过来：
+
+```sh
+atomnet-cli add atomnet:NZUXG... bob
+atomnet-cli contacts
+```
+
+`bob` 是本地昵称，只影响显示，不参与加密。
+
+### 4.5 接收消息
+
+```sh
+atomnet-cli listen
+```
+
+```
+listening as UKJNR-4RE3G-YLHJE-JIODA-WRRUX-IUSMG on relay.example.com:4433 (Ctrl+C to stop)
+* session established with alice
+[alice] hello
+```
+
+- 只有在这个命令运行期间才能收到消息。
+- 退出、断网、锁屏都会断开；期间到达的数据直接丢弃，不补发。
+- 发送前可以用 `lookup` 看对方在不在线。
+
+### 4.6 查看在线状态
+
+```sh
+atomnet-cli lookup bob
+```
+
+```
+bob is online
+```
+
+### 4.7 发送消息
+
+```sh
+atomnet-cli send bob "hello from alice"
+```
+
+```
+sent 16 bytes to bob (no delivery confirmation by design)
+```
+
+发送流程是：连接中继 → 查找 bob → 建立 Noise 会话 → 发一个 DATA 报文 → 退出。
+
+如果 bob 不在线：
+
+```
+error: bob is offline; message dropped
+```
+
+如果 bob 在线但 `listen` 没有运行（例如程序卡住），`send` 会等到超时：
+
+```
+error: open session: context deadline exceeded
+```
+
+### 4.8 两台机器互通的最小步骤
+
+机器 B：
+
+```sh
+atomnet-cli init
+# 复制输出的 contact 给 A
+atomnet-cli relay <中继地址> <指纹>
+atomnet-cli add <A 的 contact> alice
+atomnet-cli listen
+```
+
+机器 A：
+
+```sh
+atomnet-cli init
+# 复制输出的 contact 给 B
+atomnet-cli relay <中继地址> <指纹>
+atomnet-cli add <B 的 contact> bob
+atomnet-cli lookup bob
+atomnet-cli send bob "hello"
+```
+
+---
+
+## 5. 命令速查
+
+| 命令 | 作用 |
+|---|---|
+| `atomnet-cli init` | 生成身份（已存在则只打印） |
+| `atomnet-cli whoami` | 打印 device id 与 contact |
+| `atomnet-cli relay <addr> <fp>` | 设置中继 |
+| `atomnet-cli add <contact> [name]` | 保存联系人 |
+| `atomnet-cli contacts` | 列出联系人 |
+| `atomnet-cli lookup <peer>` | 查询在线 |
+| `atomnet-cli send <peer> <text>` | 发一条消息 |
+| `atomnet-cli listen` | 持续接收 |
+
+`<peer>` 可以是昵称、device id 或完整 `atomnet:` 卡片。
+
+---
+
+## 6. 故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `relay not configured` | 没执行 `relay` | 先配置中继地址和指纹 |
+| `certificate fingerprint mismatch` | 指纹抄错，或中继换了证书 | 核对中继日志里的指纹 |
+| `handshake with ... timeout` | UDP 被拦、端口没开、地址错 | 检查安全组/防火墙；换网络试；确认中继在监听 |
+| `peer is offline` | 对方没运行 `listen`，或连的是另一台中继 | 让对方先 `listen`；确认双方 `relay` 一致 |
+| `open session: context deadline exceeded` | 对方在线但没响应（进程卡住/被杀） | 让对方重启 `listen` |
+| 收到消息但顺序乱了 | UDP 乱序，按到达显示 | 设计如此，不保证顺序 |
+| 偶尔丢消息 | 无 ACK、无重传 | 设计如此，重要内容请对方确认 |
+| 重装后联系不上 | 重新生成了身份 | 重新交换 contact |
+| 中继重启后全掉线 | 在线表在内存，重启即清空 | 客户端重新连接注册 |
+
+### 判断 UDP 是否可用
+
+在本机向中继端口发一个 UDP 包，能收到 DTLS 响应就说明通。最直接的办法是运行 `atomnet-cli lookup <peer>`：
+
+- 立刻报 `handshake ... timeout` → UDP 被拦；
+- 报 `peer is offline` → 链路正常，是对方没在线。
+
+企业网、校园网、酒店 Wi-Fi 经常只放行 DNS 和 HTTP(S)。本产品没有 TCP 回退，这些网络下无法使用。
+
+---
+
+## 7. 安全建议
+
+1. **指纹要带外核对。** 通过聊天工具发指纹和通过聊天工具发公钥一样，都可能被中间人替换。理想做法是当面/电话核对前 8 位。
+2. **不要公开运营中继。** 一旦对陌生人开放，你会成为滥用流量的出口。至少配置 `max_conns_total`、每 IP 限额，并准备封禁手段。
+3. **私钥文件不要备份到云盘。** `identity.json` 是明文私钥（CLI 阶段），泄露即身份被完全接管。
+4. **`-debug` 不要常开。** 它会打印 `device_id`，削弱元数据保护。
+5. **重装前想清楚。** 身份没有找回机制，换机只能重新交换联系人。
+6. **中继日志不要记录源 IP 与 device id。** 默认只输出级别和错误；部署时也不要加反向代理日志。
+
+---
+
+## 8. 当前能力边界
+
+已实现：身份、DTLS 接入、注册、在线查询、单中继会话、文字收发。
+
+未实现：多中继联邦、文件、音视频、图形界面、系统密钥库、断线重连、离线消息。
+
+完整列表见 [design.md](design.md) 与 [architecture.md](architecture.md) 的"尚未实现"。

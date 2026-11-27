@@ -323,29 +323,53 @@ func ParseNotFound(b []byte) (NotFound, error) {
 	return n, nil
 }
 
-// Open starts an end-to-end session. The payload is a 16 byte target device
-// id followed by the first Noise handshake message.
+// Open starts an end-to-end session.
+//
+// The payload carries the initiator's identity and a signature over the whole
+// message, because a relay must never be trusted to tell the responder who is
+// calling. The body is the first Noise handshake message.
 type Open struct {
+	From   [id.Size]byte
+	EdPub  [32]byte
 	Target [id.Size]byte
+	Sig    [64]byte
 	Body   []byte
+}
+
+const openHeaderLen = id.Size + 32 + id.Size + 64
+
+// SignedData is the byte string covered by Sig.
+func (o *Open) SignedData() []byte {
+	b := make([]byte, 0, openHeaderLen+len(o.Body))
+	b = append(b, o.From[:]...)
+	b = append(b, o.EdPub[:]...)
+	b = append(b, o.Target[:]...)
+	b = append(b, o.Body...)
+	return b
 }
 
 // Marshal encodes the payload.
 func (o Open) Marshal() []byte {
-	b := make([]byte, id.Size+len(o.Body))
-	copy(b, o.Target[:])
-	copy(b[id.Size:], o.Body)
+	b := make([]byte, openHeaderLen+len(o.Body))
+	off := copy(b, o.From[:])
+	off += copy(b[off:], o.EdPub[:])
+	off += copy(b[off:], o.Target[:])
+	off += copy(b[off:], o.Sig[:])
+	copy(b[off:], o.Body)
 	return b
 }
 
 // ParseOpen decodes the payload.
 func ParseOpen(b []byte) (Open, error) {
 	var o Open
-	if len(b) < id.Size {
+	if len(b) < openHeaderLen {
 		return o, errors.New("wire: short OPEN")
 	}
-	copy(o.Target[:], b[:id.Size])
-	o.Body = b[id.Size:]
+	off := copy(o.From[:], b)
+	off += copy(o.EdPub[:], b[off:])
+	off += copy(o.Target[:], b[off:])
+	off += copy(o.Sig[:], b[off:])
+	o.Body = b[off:]
 	return o, nil
 }
 

@@ -85,13 +85,22 @@ func TestLookupRoundTrip(t *testing.T) {
 
 func TestOpenRoundTrip(t *testing.T) {
 	o := Open{Body: []byte("handshake")}
+	o.From[1] = 3
 	o.Target[3] = 7
+	o.EdPub[0] = 9
+	o.Sig[0] = 11
 
 	parsed, err := ParseOpen(o.Marshal())
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if parsed.Target != o.Target || string(parsed.Body) != string(o.Body) {
-		t.Fatal("open mismatch")
+	if parsed.Target != o.Target || parsed.From != o.From || parsed.EdPub != o.EdPub {
+		t.Fatal("open fields mismatch")
+	}
+	if parsed.Sig != o.Sig || string(parsed.Body) != string(o.Body) {
+		t.Fatal("open body or signature mismatch")
+	}
+	if string(parsed.SignedData()) != string(o.SignedData()) {
+		t.Fatal("open signed data mismatch")
 	}
 }

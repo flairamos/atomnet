@@ -113,4 +113,4 @@ Noise 的每次握手都使用新的临时密钥，因此单次会话的密钥�
 | `internal/certs` 自签证书 + 指纹固定 | 完成 |
 | `internal/id` 设备 ID 派生与编码 | 完成 |
 | 中继侧 DTLS + 注册验签 | 完成 |
-| 端到端 Noise IK | 未实现（M2） |
+| 端到端 Noise IK + 显式 nonce + 重放窗口 | 完成（M2） |
