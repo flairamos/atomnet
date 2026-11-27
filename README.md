@@ -1,0 +1,97 @@
+# atomnet
+
+一个开源的、一对一、端到端加密的通信工具。中继只做盲转发：不存储内容、不缓存数据、不保证送达。
+
+- 平台：Windows、Android（前台运行，关闭即断开）
+- 传输：纯 UDP
+- 身份：安装时生成的 Ed25519 公钥，公钥即地址
+- 中继：可自建、可联邦、可替换，客户端不内置任何服务器
+- 许可：AGPL-3.0
+
+> **本项目只提供软件。** 仓库内不包含、也不会内置任何可用的中继服务器地址。中继由使用者自行部署并承担全部责任。使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+
+## 当前状态
+
+| 模块 | 状态 |
+|---|---|
+| 线协议（头、注册、查找、会话、数据） | 完成 |
+| 中继：DTLS、注册验签、在线表、路由钉住、转发、限速 | 完成（M1） |
+| 中继联邦：拓扑同步、多跳查找、防环防投毒 | 设计完成，未实现（M3） |
+| 客户端核心：身份、会话、Noise IK、文字 | 未开始（M2） |
+| 文件（接收方拉块）、音视频（RTP 透传） | 未开始（M4/M5） |
+| Windows / Android 界面 | 未开始（M6） |
+
+## 快速开始（中继）
+
+```sh
+go build -o bin/relayd ./relayd/cmd/relayd
+./bin/relayd -listen 0.0.0.0:4433
+```
+
+首次启动会在当前目录生成 `relay.crt` / `relay.key`，并打印证书指纹：
+
+```
+level=INFO msg="generated relay certificate" path=relay.crt fingerprint=5F:6C:...:B5
+level=INFO msg="relay listening" addr=0.0.0.0:4433
+```
+
+把这个指纹抄下来，填进客户端配置和上游对等体的配置。**指纹就是中继的身份**，没有它客户端无法判断自己连的是不是你的中继。
+
+### 配置文件
+
+复制 [relayd.example.json](relayd.example.json) 为 `relayd.json` 后修改：
+
+```json
+{
+  "listen": "0.0.0.0:4433",
+  "cert_file": "relay.crt",
+  "key_file": "relay.key",
+  "peers": [
+    {
+      "addr": "relay2.example.com:4433",
+      "fingerprint": "7D:2E:...:08",
+      "relay_id": "relay2"
+    }
+  ],
+  "limits": {
+    "register_ttl_seconds": 30,
+    "route_ttl_seconds": 60,
+    "idle_timeout_seconds": 45,
+    "max_conns_per_ip": 8,
+    "max_conns_total": 10000,
+    "handshake_per_second_per_ip": 2,
+    "handshake_burst_per_ip": 4,
+    "packets_per_second_per_ip": 500,
+    "packets_burst_per_ip": 1000
+  }
+}
+```
+
+`peers` 在 M1 中只被解析和校验，联邦转发在 M3 落地。
+
+## 文档
+
+- [docs/design.md](docs/design.md)：产品边界、分层、已知限制
+- [docs/protocol.md](docs/protocol.md)：线协议（头、消息、流程、大小预算）
+- [docs/federation.md](docs/federation.md)：拓扑同步与在线目录（M3 设计）
+- [docs/crypto.md](docs/crypto.md)：DTLS、Noise IK、密钥管理、威胁模型
+- [docs/legal.md](docs/legal.md)：许可证、免责、出口管制
+
+## 设计要点
+
+1. **纯 UDP**：不用 QUIC/TCP，链路层安全用 DTLS 1.2，端到端用 Noise IK。
+2. **发现与数据分离**：先 `LOOKUP` 查对方是否在线，查到后钉住 `route_id`，后续数据包只带 `route_id`，不再查询。
+3. **中继不可信**：中继能看到"谁找谁、什么时候、多大"，但看不到内容——内容在端到端层加密。
+4. **无送达保证**：不做 ACK、不做重传、不做离线消息；对方不在线期间的数据直接丢弃。
+5. **零落盘**：中继只保留内存表（在线设备、路由、限速桶），不写会话数据，日志不写载荷和公钥。
+
+## 开发
+
+```sh
+go test ./...
+go vet ./...
+```
+
+## 许可
+
+AGPL-3.0，见 [LICENSE](LICENSE)。
