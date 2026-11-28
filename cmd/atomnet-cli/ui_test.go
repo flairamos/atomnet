@@ -115,3 +115,47 @@ func TestUIRejectsBadContact(t *testing.T) {
 		t.Fatalf("expected 400, got %d", rec.Code)
 	}
 }
+
+func TestTokenGate(t *testing.T) {
+	s := &uiServer{token: "secret"}
+	handler := s.withToken(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Missing token.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no token: got %d", rec.Code)
+	}
+
+	// Wrong token.
+	req = httptest.NewRequest(http.MethodGet, "/?token=wrong", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: got %d", rec.Code)
+	}
+
+	// Correct token is exchanged for a cookie and a redirect.
+	req = httptest.NewRequest(http.MethodGet, "/?token=secret", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("correct token: got %d", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != "atomnet_token" {
+		t.Fatalf("expected atomnet_token cookie, got %v", cookies)
+	}
+
+	// The cookie is accepted on the next request.
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie: got %d", rec.Code)
+	}
+}

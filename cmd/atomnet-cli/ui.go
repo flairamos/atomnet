@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"atomnet/core/appstate"
 	"atomnet/core/client"
 	"atomnet/core/identity"
 )
@@ -38,6 +40,7 @@ type uiServer struct {
 	cfg   *config
 	ident *identity.Identity
 	log   *slog.Logger
+	token string
 
 	clientMu  sync.Mutex
 	client    *client.Client
@@ -56,8 +59,13 @@ type uiServer struct {
 func cmdUI(args []string) error {
 	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
 	addr := flags.String("addr", "127.0.0.1:8787", "web UI listen address")
+	token := flags.String("token", "", "require this token on the first request")
+	dataDir := flags.String("data", "", "override the data directory")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *dataDir != "" {
+		_ = os.Setenv(appstate.EnvHome, *dataDir)
 	}
 
 	cfg, err := loadConfig()
@@ -73,6 +81,7 @@ func cmdUI(args []string) error {
 		cfg:   cfg,
 		ident: ident,
 		log:   slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		token: *token,
 		subs:  make(map[chan []byte]struct{}),
 	}
 	if err := s.connect(); err != nil {
@@ -92,8 +101,42 @@ func cmdUI(args []string) error {
 	}
 	fmt.Printf("atomnet ui: http://%s\n", ln.Addr())
 
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: s.withToken(mux), ReadHeaderTimeout: 10 * time.Second}
 	return server.Serve(ln)
+}
+
+// withToken protects a loopback-only UI from other apps on the same device.
+// The first request carries ?token=..., which is exchanged for a cookie.
+func (s *uiServer) withToken(next http.Handler) http.Handler {
+	if s.token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok := func(v string) bool {
+			return subtle.ConstantTimeCompare([]byte(v), []byte(s.token)) == 1
+		}
+
+		if c, err := r.Cookie("atomnet_token"); err == nil && ok(c.Value) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if q := r.URL.Query().Get("token"); q != "" && ok(q) {
+			http.SetCookie(w, &http.Cookie{
+				Name:     "atomnet_token",
+				Value:    s.token,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+			clean := *r.URL
+			query := clean.Query()
+			query.Del("token")
+			clean.RawQuery = query.Encode()
+			http.Redirect(w, r, clean.String(), http.StatusFound)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
 }
 
 func (s *uiServer) routes(mux *http.ServeMux) {

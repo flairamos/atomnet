@@ -375,8 +375,9 @@ atomnet ui: http://127.0.0.1:8787
 
 说明：
 
-- 这是本地 Web UI，不是原生 App；同一套 HTTP API 之后可以给 Wails / Kotlin 原生壳复用。
+- 这是本地 Web UI，不是原生 App；同一套 HTTP API 之后可以给原生壳复用。
 - Windows 用户也可以用原生桌面版（[apps/desktop](../apps/desktop)，Wails 构建），功能相同、不用开浏览器。
+- Android 版是 WebView + 设备内 Go 后端，构建与安装见 [apps/android/README.md](../apps/android/README.md)。
 - 默认只监听 `127.0.0.1`，**不要**改成 `0.0.0.0` 暴露到公网——UI 没有登录，能访问就能用你的身份。
 - 同一设备不要同时跑 `ui` 和 `listen`：两者会用同一个身份注册，后连上的会把前一个顶掉。
 

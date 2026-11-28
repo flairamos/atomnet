@@ -23,7 +23,7 @@
 | 界面：本地 Web UI（Windows/Android 浏览器）+ HTTP API | 完成（M6） |
 | Windows 桌面版：Wails 原生窗口，绑定 Go 核心 | 完成（M6+） |
 | 运维：doctor 诊断、版本、systemd 单元、运维手册 | 完成（M7） |
-| Android 应用 | 未实现（Wails 不支持 Android，见 [docs/android.md](docs/android.md)） |
+| Android：WebView + 设备内 Go 后端，APK 构建流程 | 完成构建（arm64，未真机验证，见 [apps/android](apps/android)） |
 
 ## 快速开始（中继）
 
@@ -79,7 +79,8 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 
 - [docs/usage.md](docs/usage.md)：**使用手册**（部署中继、配置客户端、双机互通、文件/UI/RTP、排障）
 - [docs/operations.md](docs/operations.md)：**运维手册**（端口、配置、容量、监控、升级、事故处理）
-- [docs/android.md](docs/android.md)：**Android 方案**（Wails 不支持 Android；Go 核心 + WebView 路线）
+- [docs/android.md](docs/android.md)：**Android 方案**（WebView + Go 可执行，构建与安全设计）
+- [apps/android/README.md](apps/android/README.md)：**Android 工程**（构建脚本、安装、限制）
 - [apps/desktop/README.md](apps/desktop/README.md)：**Windows 桌面版**（Wails 构建说明）
 - [docs/architecture.md](docs/architecture.md)：**架构与实现**（分层、代码地图、一次通信的完整路径、并发与密码学细节）
 - [docs/design.md](docs/design.md)：产品边界、分层、已知限制
@@ -109,6 +110,13 @@ Windows 桌面版（Wails）：
 go install github.com/wailsapp/wails/v2/cmd/wails@latest
 cd apps/desktop && wails build
 # 产物：apps/desktop/build/bin/atomnet.exe
+```
+
+Android（WebView + 设备内 Go 后端，需 JDK 17 + Android SDK）：
+
+```powershell
+.\apps\android\build.ps1 -Jdk "C:\path\to\jdk-17"
+# 产物：apps\android\build\atomnet.apk
 ```
 
 完整流程与排障见 [docs/usage.md](docs/usage.md)。
