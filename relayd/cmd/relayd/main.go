@@ -4,11 +4,13 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"atomnet/internal/version"
 	"atomnet/relayd/internal/config"
 	"atomnet/relayd/internal/server"
 )
@@ -17,7 +19,13 @@ func main() {
 	configPath := flag.String("config", "relayd.json", "path to JSON configuration file")
 	listen := flag.String("listen", "", "override the configured listen address")
 	debug := flag.Bool("debug", false, "enable debug logging")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("relayd", version.Version)
+		return
+	}
 
 	level := slog.LevelInfo
 	if *debug {

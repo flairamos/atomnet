@@ -19,8 +19,10 @@
 | 客户端核心：身份、DTLS、Noise IK、会话、文字、CLI | 完成（M2） |
 | 中继联邦：对等体认证、跨服务器查找与转发、地址通告 | 完成（M3，一跳直连） |
 | 文件传输：接收方拉块、窗口重试、SHA-256 校验 | 完成（M4） |
-| 音视频（RTP 透传） | 未实现（M5） |
-| Windows / Android 界面 | 未实现（M6） |
+| 音视频：RTP 一包一报文、不重组不缓存、UDP 隧道命令 | 完成（M5） |
+| 界面：本地 Web UI（Windows/Android 浏览器）+ HTTP API | 完成（M6） |
+| 运维：doctor 诊断、版本、systemd 单元、运维手册 | 完成（M7） |
+| 原生 Windows / Android 外壳 | 未实现（复用同一套 HTTP API） |
 
 ## 快速开始（中继）
 
@@ -74,7 +76,8 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 
 ## 文档
 
-- [docs/usage.md](docs/usage.md)：**使用手册**（部署中继、配置客户端、双机互通、排障）
+- [docs/usage.md](docs/usage.md)：**使用手册**（部署中继、配置客户端、双机互通、文件/UI/RTP、排障）
+- [docs/operations.md](docs/operations.md)：**运维手册**（端口、配置、容量、监控、升级、事故处理）
 - [docs/architecture.md](docs/architecture.md)：**架构与实现**（分层、代码地图、一次通信的完整路径、并发与密码学细节）
 - [docs/design.md](docs/design.md)：产品边界、分层、已知限制
 - [docs/protocol.md](docs/protocol.md)：线协议（头、消息、流程、大小预算）
@@ -93,6 +96,8 @@ go build -o bin/atomnet-cli ./cmd/atomnet-cli
 ./bin/atomnet-cli listen                    # 接收
 ./bin/atomnet-cli send bob "hello"          # 发送文字
 ./bin/atomnet-cli sendfile bob ./file.bin   # 发送文件
+./bin/atomnet-cli ui                        # 浏览器界面 http://127.0.0.1:8787
+./bin/atomnet-cli doctor                    # 诊断
 ```
 
 完整流程与排障见 [docs/usage.md](docs/usage.md)。

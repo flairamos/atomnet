@@ -8,17 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"atomnet/core/client"
 	"atomnet/core/identity"
 	"atomnet/internal/id"
+	"atomnet/internal/version"
 )
 
 const operationTimeout = 20 * time.Second
@@ -53,6 +56,15 @@ func main() {
 		err = cmdSend(os.Args[2:])
 	case "sendfile":
 		err = cmdSendFile(os.Args[2:])
+	case "rtp":
+		err = cmdRTP(os.Args[2:])
+	case "ui":
+		err = cmdUI(os.Args[2:])
+	case "doctor":
+		err = cmdDoctor()
+	case "version":
+		fmt.Println("atomnet-cli", version.Version)
+		return
 	case "listen":
 		err = cmdListen()
 	case "help", "-h", "--help":
@@ -80,6 +92,10 @@ func usage() {
   lookup <peer>                ask the relay whether a peer is online
   send <peer> <text>           open a session and send one message
   sendfile <peer> <path>       send a file (receiver pulls chunks)
+  rtp <peer> <local> <dest>    tunnel raw RTP/UDP packets to a peer
+  ui [flags]                   serve a local web UI (default 127.0.0.1:8787)
+  doctor                       check identity, relay config and handshake
+  version                      print the version
   listen                       receive messages and save incoming files
 
 Environment:
@@ -420,6 +436,113 @@ func cmdSendFile(args []string) error {
 	}
 	fmt.Printf("sent %s (%d bytes, sha256 %x) to %s\n", offer.Name, offer.Size, offer.SHA256[:6], label(cfg, peer))
 	return nil
+}
+
+// cmdRTP bridges a local UDP socket to an end-to-end session. Packets arriving
+// on local-listen are sent to the peer; packets from the peer are written to
+// deliver-to. Intended for feeding real media tools (ffmpeg, gstreamer, ...).
+func cmdRTP(args []string) error {
+	if len(args) != 3 {
+		return errors.New("usage: atomnet-cli rtp <peer> <local-listen> <deliver-to>")
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	peer, err := resolvePeer(cfg, args[0])
+	if err != nil {
+		return err
+	}
+	ident, err := loadIdentity(true)
+	if err != nil {
+		return err
+	}
+
+	localAddr, err := net.ResolveUDPAddr("udp", args[1])
+	if err != nil {
+		return err
+	}
+	in, err := net.ListenUDP("udp", localAddr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	deliverAddr, err := net.ResolveUDPAddr("udp", args[2])
+	if err != nil {
+		return err
+	}
+	out, err := net.DialUDP("udp", nil, deliverAddr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	c, err := connect(ctx, cfg, ident)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+
+	var sent, received atomic.Uint64
+	c.OnRTP(func(_ identity.Contact, packet []byte) {
+		if _, err := out.Write(packet); err == nil {
+			received.Add(1)
+		}
+	})
+
+	sess, err := c.OpenSession(ctx, peer)
+	if err != nil {
+		if errors.Is(err, client.ErrOffline) {
+			return fmt.Errorf("%s is offline", label(cfg, peer))
+		}
+		return fmt.Errorf("open session: %w", err)
+	}
+
+	go func() {
+		buf := make([]byte, client.MaxRTPPacket+1)
+		for {
+			n, _, err := in.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n <= 0 || n > client.MaxRTPPacket {
+				continue
+			}
+			if err := c.SendRTP(sess, buf[:n]); err == nil {
+				sent.Add(1)
+			}
+		}
+	}()
+
+	fmt.Fprintf(os.Stderr, "rtp tunnel: udp %s -> %s, peer packets -> udp %s (Ctrl+C to stop)\n",
+		args[1], label(cfg, peer), args[2])
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	clientDone := waitChannel(c)
+
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Fprintf(os.Stderr, "\nsent=%d received=%d\n", sent.Load(), received.Load())
+			return nil
+		case err := <-clientDone:
+			return err
+		case <-ticker.C:
+			fmt.Fprintf(os.Stderr, "sent=%d received=%d\n", sent.Load(), received.Load())
+		}
+	}
+}
+
+func waitChannel(c *client.Client) <-chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- c.Wait() }()
+	return ch
 }
 
 func cmdListen() error {

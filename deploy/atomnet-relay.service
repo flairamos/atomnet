@@ -1,0 +1,33 @@
+[Unit]
+Description=atomnet relay
+Documentation=https://example.invalid/atomnet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=atomnet
+Group=atomnet
+WorkingDirectory=/var/lib/atomnet
+ExecStart=/usr/local/bin/relayd -config /etc/atomnet/relayd.json
+Restart=always
+RestartSec=3
+
+# Hardening: the relay needs no privileges and no writable data.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+LimitCORE=0
+ReadWritePaths=/var/lib/atomnet
+
+[Install]
+WantedBy=multi-user.target

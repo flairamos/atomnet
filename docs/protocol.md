@@ -180,6 +180,7 @@ reason [1]
 | 3 | FILE_GET | `file_id u64 ‖ index u32` |
 | 4 | FILE_CHUNK | `file_id u64 ‖ index u32 ‖ data` |
 | 5 | FILE_DONE | `file_id u64` |
+| 6 | RTP | 一个完整的 RTP 包（≤1100 字节），不重组、不解码、不缓存 |
 
 文件传输是接收方驱动的拉块：接收方按窗口 8 发 `FILE_GET`，500ms 未收到就重发；收齐后校验 SHA-256，再发 `FILE_DONE`。中继只转发这些 DATA，不缓存、不落盘。
 

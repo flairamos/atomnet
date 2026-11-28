@@ -60,6 +60,11 @@ func (i *Identity) DeviceID() [id.Size]byte {
 	return id.MustFromEd25519(i.EdPublic())
 }
 
+// DeviceIDString returns the encoded, human readable device id.
+func (i *Identity) DeviceIDString() string {
+	return id.Encode(i.DeviceID())
+}
+
 // EdPublic returns the Ed25519 public key.
 func (i *Identity) EdPublic() ed25519.PublicKey {
 	pub, ok := i.edPriv.Public().(ed25519.PublicKey)

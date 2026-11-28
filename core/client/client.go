@@ -25,8 +25,12 @@ const (
 	KeepaliveInterval = 10 * time.Second
 	// MaxTextLen bounds a chat message so that a packet stays within the MTU.
 	MaxTextLen = 1000
+	// MaxRTPPacket bounds one RTP packet. The relay forwards it as a single
+	// datagram: no reassembly, no buffering.
+	MaxRTPPacket = 1100
 
 	kindText = 1
+	kindRTP  = 6
 )
 
 // ErrClosed is returned once the client has shut down.
@@ -59,6 +63,7 @@ type Client struct {
 	onMessage   func(peer identity.Contact, text string)
 	onSession   func(peer identity.Contact)
 	onFileOffer func(s *Session, offer FileOffer)
+	onRTP       func(peer identity.Contact, packet []byte)
 
 	filesMu sync.Mutex
 	sends   map[uint64]*sendFileState
@@ -126,6 +131,14 @@ func (c *Client) OnMessage(fn func(peer identity.Contact, text string)) {
 func (c *Client) OnSession(fn func(peer identity.Contact)) {
 	c.mu.Lock()
 	c.onSession = fn
+	c.mu.Unlock()
+}
+
+// OnRTP registers a callback for incoming RTP packets. The callback runs on
+// the read loop and must not block.
+func (c *Client) OnRTP(fn func(peer identity.Contact, packet []byte)) {
+	c.mu.Lock()
+	c.onRTP = fn
 	c.mu.Unlock()
 }
 
@@ -317,6 +330,17 @@ func (c *Client) handleData(h wire.Header, payload []byte) {
 		c.handleFileChunk(sess, plaintext)
 	case kindFileDone:
 		c.handleFileDone(plaintext)
+	case kindRTP:
+		if len(plaintext) < 2 {
+			return
+		}
+		packet := append([]byte(nil), plaintext[1:]...)
+		c.mu.Lock()
+		cb := c.onRTP
+		c.mu.Unlock()
+		if cb != nil {
+			cb(sess.peer, packet)
+		}
 	}
 }
 
@@ -448,6 +472,25 @@ func (c *Client) SendText(s *Session, text string) error {
 	copy(plaintext[1:9], msgID)
 	copy(plaintext[9:], text)
 
+	return c.sendEnvelope(s, plaintext)
+}
+
+// SendRTP forwards one RTP packet. It is sent as a single datagram and is
+// never retransmitted, reassembled or buffered.
+func (c *Client) SendRTP(s *Session, packet []byte) error {
+	if s == nil {
+		return errors.New("client: nil session")
+	}
+	if len(packet) == 0 {
+		return errors.New("client: empty RTP packet")
+	}
+	if len(packet) > MaxRTPPacket {
+		return fmt.Errorf("client: RTP packet is %d bytes, limit is %d", len(packet), MaxRTPPacket)
+	}
+
+	plaintext := make([]byte, 1+len(packet))
+	plaintext[0] = kindRTP
+	copy(plaintext[1:], packet)
 	return c.sendEnvelope(s, plaintext)
 }
 

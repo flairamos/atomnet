@@ -79,6 +79,8 @@ atomnet/
 | `core/client/client.go` | 单连接客户端：读循环、等待通道、会话表 |
 | `core/client/file.go` | 文件拉块：发送端分块、接收端窗口/重试/SHA-256 校验 |
 | `cmd/atomnet-cli/main.go` | 全部子命令 |
+| `cmd/atomnet-cli/ui.go` | 本地 HTTP API + 内嵌 Web UI（SSE 推送消息/文件事件） |
+| `cmd/atomnet-cli/doctor.go` | 诊断检查（身份、配置、数据目录、握手） |
 
 ---
 
@@ -228,6 +230,32 @@ R1: route(r1) = {A, R2}      R2: route(r1) = {R1, B}
 - 状态分别在 `Client.sends` / `Client.recvs`，按 64 位 `file_id` 索引，读循环里直接分发，不阻塞。
 - 任一端退出，传输自然中断；没有断点续传。
 
+### 3.8 音视频透传
+
+RTP 走 `DATA` 的 kind 6：一个 RTP 包 = 一个端到端 AEAD 报文，最大 1100 字节。中继和客户端都不重组、不缓存、不重传；抖动缓冲、丢帧恢复、编解码都在端点。
+
+`atomnet-cli rtp` 是一个 UDP 隧道：本地 `local` 端口收到的包 → 会话；会话收到的包 → 本地 `deliver-to` 地址。这样可以直接用 ffmpeg/gstreamer 验证链路，而不需要先写一个完整的媒体栈。
+
+### 3.9 本地 UI 与 HTTP API
+
+`atomnet-cli ui` 启动一个只监听 `127.0.0.1` 的 HTTP 服务，内嵌一份单页应用：
+
+| 端点 | 作用 |
+|---|---|
+| `GET /` | 内嵌 HTML |
+| `GET /api/state` | 身份、中继、联系人、连接状态、统计、下载列表 |
+| `POST /api/relay` | 保存中继并重连 |
+| `POST /api/contacts` | 解析并保存联系人卡片 |
+| `POST /api/send` | 发文字 |
+| `POST /api/sendfile` | 上传并发送文件 |
+| `GET /api/events` | SSE：消息、文件、会话、状态 |
+| `GET /api/doctor` | 诊断结果 |
+| `GET /downloads/…` | 已接收文件 |
+
+UI 进程自己持有一个 `client.Client`，回调里把事件广播给所有 SSE 订阅者。没有登录，所以默认只绑定回环地址；这是有意的取舍——本机用户本来就能读取 `identity.json`。
+
+原生 Windows/Android 外壳可以直接复用这些端点，或跳过 HTTP 直接调用 `core/client`。
+
 ---
 
 ## 4. 并发模型
@@ -360,7 +388,7 @@ go test ./...
 | 模块 | 说明 |
 |---|---|
 | 多跳联邦 | v1 只支持直连对等体一跳；三台链式拓扑不转发 |
-| 音视频（M5） | RTP 一包一报文、固定 GOP |
-| 界面（M6） | Windows / Android 前台应用 |
+| 原生界面 | 当前是浏览器 UI；Windows/Android 原生壳可复用同一套 HTTP API |
 | 系统密钥库 | 目前 CLI 明文私钥文件（0600），桌面/移动端接入 DPAPI / Keystore |
 | 重连与续传 | 客户端断线不自动重连；文件不支持断点续传 |
+| 指标端点 | 只有日志与 `doctor`，没有 Prometheus 之类的指标 |

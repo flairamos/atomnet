@@ -162,12 +162,22 @@ func (c *Client) OnFileOffer(fn func(s *Session, offer FileOffer)) {
 }
 
 // SendFile offers path and serves chunk requests until the receiver confirms
-// completion, the context expires, or the client closes.
+// completion, the context expires, or the client closes. The receiver sees the
+// file's base name.
 func (c *Client) SendFile(ctx context.Context, s *Session, path string) (FileOffer, error) {
+	return c.SendFileNamed(ctx, s, path, filepath.Base(path))
+}
+
+// SendFileNamed is SendFile with an explicit display name.
+func (c *Client) SendFileNamed(ctx context.Context, s *Session, path, name string) (FileOffer, error) {
 	var offer FileOffer
 
 	if s == nil {
 		return offer, errors.New("client: nil session")
+	}
+	name = filepath.Base(name)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = filepath.Base(path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -209,7 +219,7 @@ func (c *Client) SendFile(ctx context.Context, s *Session, path string) (FileOff
 
 	offer = FileOffer{
 		ID:     id,
-		Name:   filepath.Base(path),
+		Name:   name,
 		Size:   info.Size(),
 		Chunk:  fileChunkSize,
 		SHA256: digest,

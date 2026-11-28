@@ -356,6 +356,77 @@ atomnet-cli lookup bob
 atomnet-cli send bob "hello"
 ```
 
+### 4.10 浏览器界面
+
+```sh
+atomnet-cli ui -addr 127.0.0.1:8787
+```
+
+```
+atomnet ui: http://127.0.0.1:8787
+```
+
+用 Windows 或 Android 的浏览器打开这个地址即可。界面提供：
+
+- 联系人列表与添加（粘贴 `atomnet:` 卡片）
+- 文字聊天
+- 文件发送（浏览器上传）与接收（自动保存到 `downloads/`，可点击下载）
+- 中继设置与"诊断"按钮（直接显示 `doctor` 的检查结果）
+
+说明：
+
+- 这是本地 Web UI，不是原生 App；同一套 HTTP API 之后可以给 Wails / Kotlin 原生壳复用。
+- 默认只监听 `127.0.0.1`，**不要**改成 `0.0.0.0` 暴露到公网——UI 没有登录，能访问就能用你的身份。
+- 同一设备不要同时跑 `ui` 和 `listen`：两者会用同一个身份注册，后连上的会把前一个顶掉。
+
+### 4.11 实时音视频（RTP 隧道）
+
+`rtp` 把本地 UDP 包原样送进会话，把对端的包原样写到本地地址，可以直接接 ffmpeg / gstreamer / 摄像头工具：
+
+```sh
+# B 侧：监听本地 5004，收到的对端包写到 5006
+atomnet-cli rtp alice 127.0.0.1:5004 127.0.0.1:5006
+
+# A 侧：监听本地 5006，收到的对端包写到 5004
+atomnet-cli rtp bob 127.0.0.1:5006 127.0.0.1:5004
+```
+
+之后把本地的媒体发送端指向自己的 `local` 端口，接收端监听自己的 `deliver-to` 端口即可。
+
+规则：
+
+- 一个 RTP 包 = 一个报文，**不重组、不解码、不缓存**。
+- 单包上限 1100 字节；超过会被丢弃。
+- 丢包不重传；解码端需要自己处理抖动和丢帧。
+- 编码端建议固定 GOP（约 2 秒一个 I 帧），否则丢一个关键帧会花屏很久。
+- 会话建立后每 5 秒打印 `sent=… received=…`，Ctrl+C 退出。
+
+### 4.12 诊断
+
+```sh
+atomnet-cli doctor
+```
+
+```
+✓ identity           UKJNR-4RE3G-YLHJE-JIODA-WRRUX-IUSMG
+✓ relay config       relay.example.com:4433
+✓ relay fingerprint  well formed SHA-256
+✓ data directory     /home/alice/.config/atomnet/downloads
+✓ relay handshake    DTLS + registration succeeded
+✓ contacts           1 saved: bob
+
+all checks passed
+```
+
+它会真正做一次 DTLS 握手 + 注册，所以能区分"配置错"和"网络不通"。
+
+### 4.13 版本
+
+```sh
+atomnet-cli version
+relayd -version
+```
+
 ---
 
 ## 5. 命令速查
@@ -370,7 +441,12 @@ atomnet-cli send bob "hello"
 | `atomnet-cli lookup <peer>` | 查询在线 |
 | `atomnet-cli send <peer> <text>` | 发一条文字消息 |
 | `atomnet-cli sendfile <peer> <path>` | 发送文件 |
+| `atomnet-cli rtp <peer> <local> <dest>` | RTP/UDP 隧道 |
+| `atomnet-cli ui [-addr]` | 启动浏览器界面 |
+| `atomnet-cli doctor` | 诊断 |
+| `atomnet-cli version` | 版本 |
 | `atomnet-cli listen` | 持续接收文字与文件 |
+| `relayd -version` | 中继版本 |
 
 `<peer>` 可以是昵称、device id 或完整 `atomnet:` 卡片。
 
@@ -393,6 +469,9 @@ atomnet-cli send bob "hello"
 | 日志出现 `peer auth: bad signature` | 指纹抄错，或对方证书换过 | 重新抓取对方指纹并更新配置 |
 | `sendfile` 报 `sha256 mismatch` | 传输过程中断或数据损坏 | 重发；检查两端是否中途退出 |
 | 文件一直不开始 | 对方 `listen` 没运行，或文件超过 1 GiB | 让对方先 `listen`；减小文件 |
+| `ui` 打不开 | 端口被占用，或只监听了 `127.0.0.1` 却从别的机器访问 | 换 `-addr`；在浏览器所在机器访问本机地址 |
+| `ui` 和 `listen` 互相顶掉 | 同一身份同时注册两次 | 只保留一个 |
+| RTP 没声音 | 端口填反、包超过 1100 字节、丢关键帧 | 核对 local/deliver 两端；调小编码包；固定 GOP |
 
 ### 判断 UDP 是否可用
 
