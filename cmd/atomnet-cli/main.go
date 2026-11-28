@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"atomnet/core/appstate"
 	"atomnet/core/client"
 	"atomnet/core/identity"
 	"atomnet/internal/id"
@@ -26,11 +26,7 @@ import (
 
 const operationTimeout = 20 * time.Second
 
-type config struct {
-	Relay            string                      `json:"relay"`
-	RelayFingerprint string                      `json:"relay_fingerprint"`
-	Contacts         map[string]identity.Contact `json:"contacts"`
-}
+type config = appstate.Config
 
 func main() {
 	if len(os.Args) < 2 {
@@ -106,71 +102,18 @@ startup; pin that value here.
 `)
 }
 
-func dataDir() string {
-	if d := os.Getenv("ATOMNET_HOME"); d != "" {
-		return d
-	}
-	base, err := os.UserConfigDir()
-	if err != nil {
-		base = "."
-	}
-	return filepath.Join(base, "atomnet")
-}
+func dataDir() string { return appstate.DataDir() }
 
-func identityPath() string { return filepath.Join(dataDir(), "identity.json") }
-func configPath() string   { return filepath.Join(dataDir(), "config.json") }
+func identityPath() string { return appstate.IdentityPath() }
+func configPath() string   { return appstate.ConfigPath() }
 
-func downloadsDir() string { return filepath.Join(dataDir(), "downloads") }
+func downloadsDir() string { return appstate.DownloadsDir() }
 
-func loadConfig() (*config, error) {
-	cfg := &config{Contacts: make(map[string]identity.Contact)}
-	data, err := os.ReadFile(configPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", configPath(), err)
-	}
-	if cfg.Contacts == nil {
-		cfg.Contacts = make(map[string]identity.Contact)
-	}
-	return cfg, nil
-}
+func loadConfig() (*config, error) { return appstate.LoadConfig() }
 
-func saveConfig(cfg *config) error {
-	if err := os.MkdirAll(dataDir(), 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(configPath(), data, 0o600)
-}
+func saveConfig(cfg *config) error { return appstate.SaveConfig(cfg) }
 
-func loadIdentity(create bool) (*identity.Identity, error) {
-	ident, err := identity.Load(identityPath())
-	if err == nil {
-		return ident, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if !create {
-		return nil, errors.New("no identity yet; run 'atomnet-cli init'")
-	}
-	ident, err = identity.Generate()
-	if err != nil {
-		return nil, err
-	}
-	if err := ident.Save(identityPath()); err != nil {
-		return nil, err
-	}
-	return ident, nil
-}
+func loadIdentity(create bool) (*identity.Identity, error) { return appstate.LoadIdentity(create) }
 
 func printIdentity(ident *identity.Identity) {
 	fmt.Printf("device id : %s\n", id.Group(id.Encode(ident.DeviceID())))

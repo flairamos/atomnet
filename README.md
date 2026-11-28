@@ -21,8 +21,9 @@
 | 文件传输：接收方拉块、窗口重试、SHA-256 校验 | 完成（M4） |
 | 音视频：RTP 一包一报文、不重组不缓存、UDP 隧道命令 | 完成（M5） |
 | 界面：本地 Web UI（Windows/Android 浏览器）+ HTTP API | 完成（M6） |
+| Windows 桌面版：Wails 原生窗口，绑定 Go 核心 | 完成（M6+） |
 | 运维：doctor 诊断、版本、systemd 单元、运维手册 | 完成（M7） |
-| 原生 Windows / Android 外壳 | 未实现（复用同一套 HTTP API） |
+| Android 应用 | 未实现（Wails 不支持 Android，见 [docs/android.md](docs/android.md)） |
 
 ## 快速开始（中继）
 
@@ -78,6 +79,8 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 
 - [docs/usage.md](docs/usage.md)：**使用手册**（部署中继、配置客户端、双机互通、文件/UI/RTP、排障）
 - [docs/operations.md](docs/operations.md)：**运维手册**（端口、配置、容量、监控、升级、事故处理）
+- [docs/android.md](docs/android.md)：**Android 方案**（Wails 不支持 Android；Go 核心 + WebView 路线）
+- [apps/desktop/README.md](apps/desktop/README.md)：**Windows 桌面版**（Wails 构建说明）
 - [docs/architecture.md](docs/architecture.md)：**架构与实现**（分层、代码地图、一次通信的完整路径、并发与密码学细节）
 - [docs/design.md](docs/design.md)：产品边界、分层、已知限制
 - [docs/protocol.md](docs/protocol.md)：线协议（头、消息、流程、大小预算）
@@ -98,6 +101,14 @@ go build -o bin/atomnet-cli ./cmd/atomnet-cli
 ./bin/atomnet-cli sendfile bob ./file.bin   # 发送文件
 ./bin/atomnet-cli ui                        # 浏览器界面 http://127.0.0.1:8787
 ./bin/atomnet-cli doctor                    # 诊断
+```
+
+Windows 桌面版（Wails）：
+
+```sh
+go install github.com/wailsapp/wails/v2/cmd/wails@latest
+cd apps/desktop && wails build
+# 产物：apps/desktop/build/bin/atomnet.exe
 ```
 
 完整流程与排障见 [docs/usage.md](docs/usage.md)。

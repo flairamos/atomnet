@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>atomnet</title>
+<style>
+  :root {
+    --bg:#0e1216; --panel:#161c22; --panel2:#1d252d; --text:#e6edf3; --muted:#8b98a5;
+    --accent:#3fb950; --accent2:#2f81f7; --danger:#f85149; --border:#2a333d;
+  }
+  * { box-sizing:border-box; }
+  html,body { height:100%; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--text); display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px;
+           background:var(--panel); border-bottom:1px solid var(--border); }
+  header .name { font-weight:600; letter-spacing:.5px; }
+  header .id { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  .badge { margin-left:auto; padding:2px 10px; border-radius:999px; font-size:12px;
+           background:#3a1d1d; color:var(--danger); }
+  .badge.on { background:#12351f; color:var(--accent); }
+  button { background:var(--panel2); color:var(--text); border:1px solid var(--border);
+           border-radius:8px; padding:7px 12px; cursor:pointer; font:inherit; }
+  button:hover { border-color:#3d4a57; }
+  button.primary { background:var(--accent2); border-color:var(--accent2); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  main { flex:1; display:flex; min-height:0; }
+  aside { width:300px; background:var(--panel); border-right:1px solid var(--border);
+          display:flex; flex-direction:column; min-height:0; }
+  aside h3 { margin:0; padding:12px 14px 6px; font-size:12px; color:var(--muted);
+             text-transform:uppercase; letter-spacing:1px; }
+  #contacts { list-style:none; margin:0; padding:0 8px 8px; overflow:auto; flex:1; }
+  #contacts li { padding:10px 12px; border-radius:8px; cursor:pointer; display:flex;
+                 flex-direction:column; gap:2px; }
+  #contacts li:hover { background:var(--panel2); }
+  #contacts li.active { background:var(--panel2); border:1px solid var(--border); }
+  .peer-name { font-weight:500; }
+  .peer-id { color:var(--muted); font-size:11px; font-family:ui-monospace,monospace; }
+  aside .add { padding:10px; border-top:1px solid var(--border); display:flex; gap:6px; }
+  aside .add input { flex:1; }
+  #downloads { border-top:1px solid var(--border); max-height:180px; overflow:auto; padding:0 8px 8px; }
+  #downloads .dl { display:flex; justify-content:space-between; gap:8px; padding:6px 8px;
+                   border-radius:6px; cursor:pointer; font-size:12px; }
+  #downloads .dl:hover { background:var(--panel2); }
+  #downloads .dl span:last-child { color:var(--muted); }
+  section.chat { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #messages { flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:8px; }
+  .msg { max-width:72%; padding:8px 12px; border-radius:12px; white-space:pre-wrap;
+         word-break:break-word; background:var(--panel2); align-self:flex-start; }
+  .msg.me { background:#1f3a5f; align-self:flex-end; }
+  .sys { align-self:center; color:var(--muted); font-size:12px; }
+  .file { align-self:flex-start; background:var(--panel2); border:1px solid var(--border);
+          border-radius:10px; padding:10px 14px; }
+  footer { display:flex; gap:8px; padding:12px; background:var(--panel);
+           border-top:1px solid var(--border); }
+  footer input[type=text] { flex:1; }
+  input,textarea { background:var(--bg); border:1px solid var(--border); color:var(--text);
+                   border-radius:8px; padding:9px 12px; font:inherit; }
+  input:focus { outline:none; border-color:var(--accent2); }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--border);
+           border-radius:12px; padding:18px; width:min(540px,92vw); }
+  dialog::backdrop { background:rgba(0,0,0,.6); }
+  dialog label { display:block; margin:10px 0 4px; color:var(--muted); font-size:12px; }
+  dialog input { width:100%; }
+  dialog .row { display:flex; gap:8px; justify-content:flex-end; margin-top:16px; }
+  .checks { margin-top:12px; font-size:12px; font-family:ui-monospace,monospace;
+            max-height:220px; overflow:auto; }
+  .checks div { padding:3px 0; border-bottom:1px dashed var(--border); }
+  .ok { color:var(--accent); } .bad { color:var(--danger); }
+  .empty { margin:auto; color:var(--muted); text-align:center; padding:40px; }
+  .hint { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="name">atomnet</span>
+  <span class="id" id="me">…</span>
+  <span class="badge" id="conn">未连接</span>
+  <button id="copy">复制公钥</button>
+  <button id="settings">设置</button>
+</header>
+<main>
+  <aside>
+    <h3>联系人</h3>
+    <ul id="contacts"></ul>
+    <div class="add">
+      <input id="contact-input" placeholder="atomnet:… 联系人串">
+      <button id="add-contact">添加</button>
+    </div>
+    <h3>收到的文件</h3>
+    <div id="downloads"></div>
+  </aside>
+  <section class="chat">
+    <div id="messages"><div class="empty">从左侧选择联系人开始</div></div>
+    <footer>
+      <input type="text" id="text" placeholder="输入消息，回车发送" disabled>
+      <button id="pick-file" disabled>文件</button>
+      <button class="primary" id="send" disabled>发送</button>
+    </footer>
+  </section>
+</main>
+
+<dialog id="settings-dialog">
+  <h3 style="margin:0 0 8px">中继设置</h3>
+  <label for="relay-addr">中继地址（host:port）</label>
+  <input id="relay-addr" placeholder="relay.example.com:4433">
+  <label for="relay-fp">中继证书指纹</label>
+  <input id="relay-fp" placeholder="5F:6C:39:…">
+  <div class="row">
+    <button id="doctor">诊断</button>
+    <button class="primary" id="save-relay">保存并连接</button>
+  </div>
+  <div class="checks" id="checks"></div>
+  <div class="row"><button id="close-settings">关闭</button></div>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const api = () => window.go.main.App;
+
+let state = { contacts: [], downloads: [], stats: {} };
+let current = null;
+const history = new Map();
+
+function shortId(s) { return s ? s.slice(0, 11) : ""; }
+function errText(e) { return typeof e === "string" ? e : (e && e.message) || String(e); }
+
+async function refresh() {
+  try {
+    state = await api().State();
+  } catch (e) {
+    $("me").textContent = "状态读取失败: " + errText(e);
+    return;
+  }
+  $("me").textContent = shortId(state.device_id);
+  $("me").title = state.device_id;
+  const badge = $("conn");
+  badge.textContent = state.connected ? "已连接" : "未连接";
+  badge.classList.toggle("on", !!state.connected);
+  $("relay-addr").value = state.relay || "";
+  $("relay-fp").value = state.relay_fingerprint || "";
+  renderContacts();
+  renderDownloads();
+}
+
+function renderContacts() {
+  const ul = $("contacts");
+  ul.innerHTML = "";
+  if (!state.contacts.length) {
+    ul.innerHTML = '<li class="peer-id">还没有联系人，先添加一个</li>';
+    return;
+  }
+  for (const c of state.contacts) {
+    const li = document.createElement("li");
+    li.className = c.id === current ? "active" : "";
+    li.innerHTML = `<span class="peer-name">${escapeHtml(c.name || "(未命名)")}</span>
+                    <span class="peer-id">${shortId(c.id)}</span>`;
+    li.onclick = () => openChat(c.id);
+    ul.appendChild(li);
+  }
+}
+
+function renderDownloads() {
+  const box = $("downloads");
+  box.innerHTML = "";
+  if (!state.downloads || !state.downloads.length) {
+    box.innerHTML = '<div class="hint" style="padding:6px 8px">暂无</div>';
+    return;
+  }
+  for (const d of state.downloads.slice(0, 30)) {
+    const row = document.createElement("div");
+    row.className = "dl";
+    row.innerHTML = `<span>${escapeHtml(d.name)}</span><span>${fmtSize(d.size)}</span>`;
+    row.onclick = () => api().OpenDownload(d.name).catch((e) => alert(errText(e)));
+    box.appendChild(row);
+  }
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function openChat(id) {
+  current = id;
+  renderContacts();
+  $("text").disabled = false;
+  $("send").disabled = false;
+  $("pick-file").disabled = false;
+  renderMessages();
+}
+
+function renderMessages() {
+  const box = $("messages");
+  const items = history.get(current) || [];
+  if (!items.length) { box.innerHTML = '<div class="empty">还没有消息</div>'; return; }
+  box.innerHTML = "";
+  for (const m of items) {
+    if (m.sys) {
+      const d = document.createElement("div");
+      d.className = "sys"; d.textContent = m.text; box.appendChild(d); continue;
+    }
+    if (m.file) {
+      const d = document.createElement("div");
+      d.className = "file";
+      d.textContent = `文件 ${m.file}${m.size ? " · " + fmtSize(m.size) : ""}`;
+      if (m.me) d.style.alignSelf = "flex-end";
+      box.appendChild(d); continue;
+    }
+    const d = document.createElement("div");
+    d.className = "msg" + (m.me ? " me" : "");
+    d.textContent = m.text;
+    box.appendChild(d);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function push(peer, item) {
+  if (!history.has(peer)) history.set(peer, []);
+  history.get(peer).push(item);
+  if (peer === current) renderMessages();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function sendText() {
+  const text = $("text").value.trim();
+  if (!text || !current) return;
+  $("text").value = "";
+  try {
+    await api().SendText(current, text);
+    push(current, { me: true, text });
+  } catch (e) {
+    push(current, { sys: true, text: "发送失败: " + errText(e) });
+  }
+}
+
+async function pickFile() {
+  if (!current) return;
+  try {
+    const r = await api().PickAndSendFile(current);
+    if (r && r.name) push(current, { me: true, file: r.name, size: r.size });
+  } catch (e) {
+    push(current, { sys: true, text: "发送文件失败: " + errText(e) });
+  }
+}
+
+$("send").onclick = sendText;
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter") sendText(); });
+$("pick-file").onclick = pickFile;
+
+$("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(state.contact || "");
+    $("copy").textContent = "已复制";
+    setTimeout(() => { $("copy").textContent = "复制公钥"; }, 1500);
+  } catch { alert("复制失败，请到设置里手动选择"); }
+};
+
+$("settings").onclick = () => $("settings-dialog").showModal();
+$("close-settings").onclick = () => $("settings-dialog").close();
+
+$("save-relay").onclick = async () => {
+  const btn = $("save-relay");
+  btn.disabled = true; btn.textContent = "连接中…";
+  try {
+    await api().SetRelay($("relay-addr").value.trim(), $("relay-fp").value.trim());
+    $("settings-dialog").close();
+    await refresh();
+  } catch (e) {
+    alert("连接失败: " + errText(e));
+  } finally {
+    btn.disabled = false; btn.textContent = "保存并连接";
+  }
+};
+
+$("doctor").onclick = async () => {
+  const box = $("checks");
+  box.innerHTML = "检查中…";
+  try {
+    const checks = await api().Doctor();
+    box.innerHTML = checks.map((c) =>
+      `<div class="${c.ok ? "ok" : "bad"}">${c.ok ? "✓" : "✗"} ${escapeHtml(c.name)} — ${escapeHtml(c.detail)}</div>`
+    ).join("");
+  } catch (e) { box.textContent = "诊断失败: " + errText(e); }
+};
+
+$("add-contact").onclick = async () => {
+  const input = $("contact-input");
+  const card = input.value.trim();
+  if (!card) return;
+  try {
+    await api().AddContact(card, "");
+    input.value = "";
+    await refresh();
+  } catch (e) { alert("添加失败: " + errText(e)); }
+};
+
+if (window.runtime && window.runtime.EventsOn) {
+  window.runtime.EventsOn("message", (ev) => {
+    push(ev.peer, { text: ev.text });
+    if (ev.peer !== current) refresh();
+  });
+  window.runtime.EventsOn("file", (ev) => {
+    push(ev.peer, { file: ev.file, size: ev.size });
+    refresh();
+  });
+  window.runtime.EventsOn("session", (ev) => push(ev.peer, { sys: true, text: "会话已建立" }));
+  window.runtime.EventsOn("status", () => refresh());
+}
+
+refresh();
+setInterval(() => { refresh().catch(() => {}); }, 10000);
+</script>
+</body>
+</html>

@@ -254,7 +254,7 @@ RTP 走 `DATA` 的 kind 6：一个 RTP 包 = 一个端到端 AEAD 报文，最�
 
 UI 进程自己持有一个 `client.Client`，回调里把事件广播给所有 SSE 订阅者。没有登录，所以默认只绑定回环地址；这是有意的取舍——本机用户本来就能读取 `identity.json`。
 
-原生 Windows/Android 外壳可以直接复用这些端点，或跳过 HTTP 直接调用 `core/client`。
+Windows 桌面版（`apps/desktop`）复用同一套配置、身份与诊断代码，但把服务方法直接绑定给 Wails，前端用 `window.go.main.App.*` 调用、用 Wails 事件接收消息，不再经过 HTTP。Android 不能用 Wails（官方无支持），可行路线见 [android.md](android.md)。
 
 ---
 
