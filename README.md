@@ -17,8 +17,9 @@
 | 线协议（头、注册、查找、会话、数据） | 完成 |
 | 中继：DTLS、注册验签、在线表、路由钉住、转发、限速 | 完成（M1） |
 | 客户端核心：身份、DTLS、Noise IK、会话、文字、CLI | 完成（M2） |
-| 中继联邦：拓扑同步、多跳查找、防环防投毒 | 设计完成，未实现（M3） |
-| 文件（接收方拉块）、音视频（RTP 透传） | 未实现（M4/M5） |
+| 中继联邦：对等体认证、跨服务器查找与转发、地址通告 | 完成（M3，一跳直连） |
+| 文件传输：接收方拉块、窗口重试、SHA-256 校验 | 完成（M4） |
+| 音视频（RTP 透传） | 未实现（M5） |
 | Windows / Android 界面 | 未实现（M6） |
 
 ## 快速开始（中继）
@@ -44,11 +45,13 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 ```json
 {
   "listen": "0.0.0.0:4433",
+  "peer_listen": "0.0.0.0:4434",
   "cert_file": "relay.crt",
   "key_file": "relay.key",
   "peers": [
     {
-      "addr": "relay2.example.com:4433",
+      "addr": "relay2.example.com:4434",
+      "device_addr": "relay2.example.com:4433",
       "fingerprint": "7D:2E:...:08",
       "relay_id": "relay2"
     }
@@ -67,7 +70,7 @@ level=INFO msg="relay listening" addr=0.0.0.0:4433
 }
 ```
 
-`peers` 在 M1 中只被解析和校验，联邦转发在 M3 落地。
+`peers` 配置后中继会与对等体建立认证链路并互相转发查找与数据，具体见 [docs/federation.md](docs/federation.md)。
 
 ## 文档
 
@@ -88,7 +91,8 @@ go build -o bin/atomnet-cli ./cmd/atomnet-cli
 ./bin/atomnet-cli relay <host:port> <指纹>   # 配置中继
 ./bin/atomnet-cli add <对方 contact> bob     # 保存联系人
 ./bin/atomnet-cli listen                    # 接收
-./bin/atomnet-cli send bob "hello"          # 发送
+./bin/atomnet-cli send bob "hello"          # 发送文字
+./bin/atomnet-cli sendfile bob ./file.bin   # 发送文件
 ```
 
 完整流程与排障见 [docs/usage.md](docs/usage.md)。

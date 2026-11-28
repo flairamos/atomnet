@@ -14,7 +14,7 @@
 |---|---|---|
 | 设备 | `atomnet-cli`（未来是 Win/Android App） | 持有身份密钥、发起/接受会话、端到端加解密 |
 | 中继 | `relayd` | DTLS 接入、在线表、查找、路由钉住、盲转发 |
-| 对等中继 | `relayd` | 拓扑同步与跨服务器转发（M3，未实现） |
+| 对等中继 | `relayd` | 拓扑同步与跨服务器转发（v1：一跳直连） |
 
 协议栈自下而上：
 
@@ -77,6 +77,7 @@ atomnet/
 | `core/link/link.go` | `dtls.Dial` + `HandshakeContext` + 固定指纹 |
 | `core/secure/secure.go` | Noise IK 握手、`Session.Seal/Open`、重放窗口 |
 | `core/client/client.go` | 单连接客户端：读循环、等待通道、会话表 |
+| `core/client/file.go` | 文件拉块：发送端分块、接收端窗口/重试/SHA-256 校验 |
 | `cmd/atomnet-cli/main.go` | 全部子命令 |
 
 ---
@@ -177,6 +178,55 @@ ct, _ := s.tx.Encrypt(nil, nil, plaintext)
 | 45s 无任何报文 | — | 读超时，关闭连接 |
 | 60s 无数据 | — | `route.GC` 删除路由 |
 | 主动关闭 | `Close()` | 读错误 → `registry.Remove` |
+
+### 3.6 跨中继转发
+
+每台中继有两个 UDP 监听：
+
+- `listen`：设备接入，DTLS 单向认证（设备校验中继指纹）。
+- `peer_listen`：中继互连，同样是 DTLS 单向认证，**拨号方**校验接受方指纹，接受方再用挑战-应答验证拨号方（见 [protocol.md §4.10](protocol.md)）。
+
+路由表里的 `Side` 有两种：
+
+```go
+type Side struct {
+    Device [16]byte   // 本机设备
+    Peer   [32]byte   // 对等体中继的证书指纹
+    IsPeer bool
+}
+```
+
+一次跨中继的查找：
+
+```
+A ──LOOKUP(id=r1,ttl=1)──► R1 ──LOOKUP(id=r1,ttl=0)──► R2
+                                                      │ 本地命中
+A ◄────────FOUND────────── R1 ◄────────FOUND──────────┘
+R1: route(r1) = {A, R2}      R2: route(r1) = {R1, B}
+```
+
+之后 `OPEN`/`DATA` 只带 `r1`，每跳用 `route.Other(r1, from)` 找到另一侧。`pending` 表用 `r1` 关联"等待中的查找"和"上游是谁"；1.5 秒没有 `FOUND`/`NOT_FOUND` 就清理并让客户端超时。
+
+中继互连的认证没有用 mTLS：`pion/dtls` 的客户端证书路径在本地复现时握手不收敛，因此改成应用层的 `PEER_CHALLENGE` + `PEER_AUTH`（证书 + ECDSA-SHA256 签名），复用已经验证可用的服务器认证路径。签名内容绑定挑战 nonce，重放无效。
+
+### 3.7 文件传输
+
+文件不经过中继的特殊处理，全部是 `DATA` 里的应用层消息（kind 2–5）。接收方驱动：
+
+```
+发送方                         接收方
+  │── FILE_OFFER(size,sha256) ─►│
+  │◄─ FILE_GET(0) ──────────────│  窗口 8
+  │── FILE_CHUNK(0) ───────────►│
+  │◄─ FILE_GET(1) ... ──────────│
+  │                              │  丢块 500ms 后重发 GET
+  │◄─ FILE_DONE ────────────────│  收齐 + sha256 通过后
+```
+
+- 块大小 1000 字节，单包明文 `1+8+4+1000`，加密后仍在 1200 字节内。
+- 发送端只做 `ReadAt(index*chunk)`，不缓存整个文件；接收端写临时文件 `.part`，校验通过后 rename。
+- 状态分别在 `Client.sends` / `Client.recvs`，按 64 位 `file_id` 索引，读循环里直接分发，不阻塞。
+- 任一端退出，传输自然中断；没有断点续传。
 
 ---
 
@@ -309,8 +359,8 @@ go test ./...
 
 | 模块 | 说明 |
 |---|---|
-| 联邦（M3） | 拓扑同步、多跳 `LOOKUP`、路由钉住跨中继；设计见 federation.md |
-| 文件（M4） | 接收方拉块、sha256 校验 |
+| 多跳联邦 | v1 只支持直连对等体一跳；三台链式拓扑不转发 |
 | 音视频（M5） | RTP 一包一报文、固定 GOP |
 | 界面（M6） | Windows / Android 前台应用 |
 | 系统密钥库 | 目前 CLI 明文私钥文件（0600），桌面/移动端接入 DPAPI / Keystore |
+| 重连与续传 | 客户端断线不自动重连；文件不支持断点续传 |

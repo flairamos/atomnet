@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,10 @@ import (
 
 // Peer is another relay this relay federates with.
 type Peer struct {
-	// Addr is host:port of the peer's DTLS listener.
+	// Addr is host:port of the peer's DTLS listener for relays.
 	Addr string `json:"addr"`
+	// DeviceAddr is the peer's device-facing listener, advertised to others.
+	DeviceAddr string `json:"device_addr,omitempty"`
 	// Fingerprint is the SHA-256 of the peer's certificate, colon separated.
 	Fingerprint string `json:"fingerprint"`
 	// RelayID is an optional human readable label.
@@ -34,19 +37,21 @@ type Limits struct {
 
 // Config is the root configuration document.
 type Config struct {
-	Listen   string `json:"listen"`
-	CertFile string `json:"cert_file"`
-	KeyFile  string `json:"key_file"`
-	Peers    []Peer `json:"peers"`
-	Limits   Limits `json:"limits"`
+	Listen     string `json:"listen"`
+	PeerListen string `json:"peer_listen"`
+	CertFile   string `json:"cert_file"`
+	KeyFile    string `json:"key_file"`
+	Peers      []Peer `json:"peers"`
+	Limits     Limits `json:"limits"`
 }
 
 // Default returns a configuration with every field populated.
 func Default() *Config {
 	return &Config{
-		Listen:   "0.0.0.0:4433",
-		CertFile: "relay.crt",
-		KeyFile:  "relay.key",
+		Listen:     "0.0.0.0:4433",
+		PeerListen: "0.0.0.0:4434",
+		CertFile:   "relay.crt",
+		KeyFile:    "relay.key",
 		Limits: Limits{
 			RegisterTTLSeconds:      30,
 			RouteTTLSeconds:         60,
@@ -71,6 +76,8 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	// Windows editors often save JSON with a UTF-8 BOM.
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
@@ -83,6 +90,9 @@ func (c *Config) ApplyDefaults() {
 	def := Default()
 	if c.Listen == "" {
 		c.Listen = def.Listen
+	}
+	if c.PeerListen == "" {
+		c.PeerListen = def.PeerListen
 	}
 	if c.CertFile == "" {
 		c.CertFile = def.CertFile

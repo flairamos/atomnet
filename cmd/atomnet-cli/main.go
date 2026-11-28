@@ -51,6 +51,8 @@ func main() {
 		err = cmdLookup(os.Args[2:])
 	case "send":
 		err = cmdSend(os.Args[2:])
+	case "sendfile":
+		err = cmdSendFile(os.Args[2:])
 	case "listen":
 		err = cmdListen()
 	case "help", "-h", "--help":
@@ -77,7 +79,8 @@ func usage() {
   contacts                     list saved contacts
   lookup <peer>                ask the relay whether a peer is online
   send <peer> <text>           open a session and send one message
-  listen                       receive messages until Ctrl+C
+  sendfile <peer> <path>       send a file (receiver pulls chunks)
+  listen                       receive messages and save incoming files
 
 Environment:
   ATOMNET_HOME                 data directory (default: <user config dir>/atomnet)
@@ -100,6 +103,8 @@ func dataDir() string {
 
 func identityPath() string { return filepath.Join(dataDir(), "identity.json") }
 func configPath() string   { return filepath.Join(dataDir(), "config.json") }
+
+func downloadsDir() string { return filepath.Join(dataDir(), "downloads") }
 
 func loadConfig() (*config, error) {
 	cfg := &config{Contacts: make(map[string]identity.Contact)}
@@ -362,12 +367,58 @@ func cmdSend(args []string) error {
 
 	sess, err := c.OpenSession(ctx, peer)
 	if err != nil {
+		if errors.Is(err, client.ErrOffline) {
+			return fmt.Errorf("%s is offline; message dropped", label(cfg, peer))
+		}
 		return fmt.Errorf("open session: %w", err)
 	}
 	if err := c.SendText(sess, text); err != nil {
 		return err
 	}
 	fmt.Printf("sent %d bytes to %s (no delivery confirmation by design)\n", len(text), label(cfg, peer))
+	return nil
+}
+
+func cmdSendFile(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: atomnet-cli sendfile <peer> <path>")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	peer, err := resolvePeer(cfg, args[0])
+	if err != nil {
+		return err
+	}
+
+	ident, err := loadIdentity(true)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	c, err := connect(ctx, cfg, ident)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+
+	sess, err := c.OpenSession(ctx, peer)
+	if err != nil {
+		if errors.Is(err, client.ErrOffline) {
+			return fmt.Errorf("%s is offline", label(cfg, peer))
+		}
+		return fmt.Errorf("open session: %w", err)
+	}
+
+	offer, err := c.SendFile(ctx, sess, args[1])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("sent %s (%d bytes, sha256 %x) to %s\n", offer.Name, offer.Size, offer.SHA256[:6], label(cfg, peer))
 	return nil
 }
 
@@ -395,6 +446,21 @@ func cmdListen() error {
 	})
 	c.OnSession(func(peer identity.Contact) {
 		fmt.Fprintf(os.Stderr, "* session established with %s\n", label(cfg, peer))
+	})
+	c.OnFileOffer(func(s *client.Session, offer client.FileOffer) {
+		name := filepath.Base(offer.Name)
+		if name == "" || name == "." {
+			name = "file"
+		}
+		dst := filepath.Join(downloadsDir(), fmt.Sprintf("%d-%s", time.Now().Unix(), name))
+		go func() {
+			fmt.Fprintf(os.Stderr, "* receiving %s (%d bytes)\n", name, offer.Size)
+			if err := c.AcceptFile(context.Background(), s, offer, dst); err != nil {
+				fmt.Fprintf(os.Stderr, "* receive %s failed: %v\n", name, err)
+				return
+			}
+			fmt.Printf("[file] %s -> %s\n", name, dst)
+		}()
 	})
 
 	fmt.Fprintf(os.Stderr, "listening as %s on %s (Ctrl+C to stop)\n", id.Group(id.Encode(c.DeviceID())), cfg.Relay)

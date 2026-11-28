@@ -58,6 +58,7 @@ cp relayd.example.json relayd.json
 ```json
 {
   "listen": "0.0.0.0:4433",
+  "peer_listen": "0.0.0.0:4434",
   "cert_file": "relay.crt",
   "key_file": "relay.key",
   "peers": [],
@@ -74,6 +75,8 @@ cp relayd.example.json relayd.json
   }
 }
 ```
+
+**两个端口要分开：** `listen` 面向设备（UDP），`peer_listen` 面向其他中继（UDP）。两者都要放行。
 
 启动：
 
@@ -137,7 +140,57 @@ journalctl -u atomnet-relay -f
 
 Windows 可以用 `nssm` 或 `sc.exe create` 把 `relayd.exe` 注册为服务，工作目录指向存放证书的目录。
 
-### 3.5 中继的资源占用
+### 3.5 两台中继互联
+
+两台机器各自生成证书、各自拿到对方指纹后，配置成对等体：
+
+**relay1.json**
+
+```json
+{
+  "listen": "0.0.0.0:4433",
+  "peer_listen": "0.0.0.0:4434",
+  "cert_file": "relay.crt",
+  "key_file": "relay.key",
+  "peers": [
+    {
+      "addr": "relay2.example.com:4434",
+      "device_addr": "relay2.example.com:4433",
+      "fingerprint": "<relay2 的证书指纹>"
+    }
+  ]
+}
+```
+
+**relay2.json**
+
+```json
+{
+  "listen": "0.0.0.0:4433",
+  "peer_listen": "0.0.0.0:4434",
+  "cert_file": "relay.crt",
+  "key_file": "relay.key",
+  "peers": [
+    {
+      "addr": "relay1.example.com:4434",
+      "device_addr": "relay1.example.com:4433",
+      "fingerprint": "<relay1 的证书指纹>"
+    }
+  ]
+}
+```
+
+要点：
+
+- 双方都要配对方，缺一不可。
+- 指纹必须完全一致；不一致时日志会出现 `peer auth: bad signature` 或直接连不上。
+- 只有证书指纹字节序较小的一方会主动拨号，这是故意的，避免双向重复连接。
+- 连上后日志出现 `peer verified`，此时跨中继查找才生效。
+- 客户端仍然只连自己那台中继；跨中继由中继之间转发。
+
+两台中继上的设备互发消息的步骤不变（见 §4.8），只是 A 和 B 的 `relay` 指向不同服务器。
+
+### 3.6 中继的资源占用
 
 - 每连接约一个 goroutine + 一个 DTLS 会话。
 - 在线表、路由表、限速桶全部在内存，条目数受 `max_conns_total` 约束。
@@ -262,7 +315,25 @@ error: bob is offline; message dropped
 error: open session: context deadline exceeded
 ```
 
-### 4.8 两台机器互通的最小步骤
+### 4.8 发送文件
+
+```sh
+atomnet-cli sendfile bob ./payload.bin
+```
+
+```
+sent payload.bin (200000 bytes, sha256 8623f57e097d) to bob
+```
+
+规则：
+
+- 文件传输是**接收方拉块**，每块 1000 字节，窗口 8 块，丢块 500ms 后自动重发。
+- 传完接收方校验整个文件的 SHA-256，不一致会删除临时文件并报错。
+- 单文件上限 1 GiB。
+- 中继不缓存、不落盘；任一端退出传输即中断，下次重新发。
+- `listen` 会自动接收文件，保存到 `<数据目录>/downloads/<时间戳>-<文件名>`，并打印 `[file] ...`。
+
+### 4.9 两台机器互通的最小步骤
 
 机器 B：
 
@@ -297,8 +368,9 @@ atomnet-cli send bob "hello"
 | `atomnet-cli add <contact> [name]` | 保存联系人 |
 | `atomnet-cli contacts` | 列出联系人 |
 | `atomnet-cli lookup <peer>` | 查询在线 |
-| `atomnet-cli send <peer> <text>` | 发一条消息 |
-| `atomnet-cli listen` | 持续接收 |
+| `atomnet-cli send <peer> <text>` | 发一条文字消息 |
+| `atomnet-cli sendfile <peer> <path>` | 发送文件 |
+| `atomnet-cli listen` | 持续接收文字与文件 |
 
 `<peer>` 可以是昵称、device id 或完整 `atomnet:` 卡片。
 
@@ -317,6 +389,10 @@ atomnet-cli send bob "hello"
 | 偶尔丢消息 | 无 ACK、无重传 | 设计如此，重要内容请对方确认 |
 | 重装后联系不上 | 重新生成了身份 | 重新交换 contact |
 | 中继重启后全掉线 | 在线表在内存，重启即清空 | 客户端重新连接注册 |
+| 跨中继查不到对方 | 两台服务器没连上，或只有一边配了 peers | 看两台日志是否有 `peer verified`；补全双边配置 |
+| 日志出现 `peer auth: bad signature` | 指纹抄错，或对方证书换过 | 重新抓取对方指纹并更新配置 |
+| `sendfile` 报 `sha256 mismatch` | 传输过程中断或数据损坏 | 重发；检查两端是否中途退出 |
+| 文件一直不开始 | 对方 `listen` 没运行，或文件超过 1 GiB | 让对方先 `listen`；减小文件 |
 
 ### 判断 UDP 是否可用
 
@@ -342,8 +418,8 @@ atomnet-cli send bob "hello"
 
 ## 8. 当前能力边界
 
-已实现：身份、DTLS 接入、注册、在线查询、单中继会话、文字收发。
+已实现：身份、DTLS 接入、注册、在线查询、单中继与两台中继（一跳）会话、文字、文件传输。
 
-未实现：多中继联邦、文件、音视频、图形界面、系统密钥库、断线重连、离线消息。
+未实现：三台及以上的链式中继（多跳）、音视频、图形界面、系统密钥库、断线重连、离线消息、断点续传。
 
 完整列表见 [design.md](design.md) 与 [architecture.md](architecture.md) 的"尚未实现"。

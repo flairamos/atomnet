@@ -1,8 +1,7 @@
-// Package route pins a two-party session to a route identifier.
+// Package route pins a session to a route identifier.
 //
-// A route is installed when a LOOKUP succeeds or when an OPEN arrives. Data
-// packets carry only the route identifier, so routing metadata never reaches
-// the endpoints.
+// A route has two sides. A side is either a local device or a peer relay, so
+// the same table serves both single relay and federated paths.
 package route
 
 import (
@@ -12,10 +11,27 @@ import (
 	"atomnet/internal/id"
 )
 
-// Entry maps one identifier to two device identifiers.
+// Side is one end of a route.
+type Side struct {
+	Device [id.Size]byte
+	Peer   [32]byte
+	IsPeer bool
+}
+
+// DeviceSide builds a side for a locally attached device.
+func DeviceSide(device [id.Size]byte) Side {
+	return Side{Device: device}
+}
+
+// PeerSide builds a side for a peer relay identified by certificate digest.
+func PeerSide(peer [32]byte) Side {
+	return Side{Peer: peer, IsPeer: true}
+}
+
+// Entry maps one identifier to two sides.
 type Entry struct {
-	A       [id.Size]byte
-	B       [id.Size]byte
+	A       Side
+	B       Side
 	Expires time.Time
 }
 
@@ -37,7 +53,7 @@ func New(ttl time.Duration) *Table {
 }
 
 // Install creates or refreshes the route between a and b.
-func (t *Table) Install(routeID uint64, a, b [id.Size]byte) {
+func (t *Table) Install(routeID uint64, a, b Side) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -45,11 +61,11 @@ func (t *Table) Install(routeID uint64, a, b [id.Size]byte) {
 }
 
 // Other returns the peer of from on the route and refreshes its expiry.
-func (t *Table) Other(routeID uint64, from [id.Size]byte) ([id.Size]byte, bool) {
+func (t *Table) Other(routeID uint64, from Side) (Side, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var zero [id.Size]byte
+	var zero Side
 	e, ok := t.m[routeID]
 	if !ok {
 		return zero, false
@@ -60,7 +76,7 @@ func (t *Table) Other(routeID uint64, from [id.Size]byte) ([id.Size]byte, bool) 
 		return zero, false
 	}
 
-	var to [id.Size]byte
+	var to Side
 	switch from {
 	case e.A:
 		to = e.B
@@ -71,6 +87,13 @@ func (t *Table) Other(routeID uint64, from [id.Size]byte) ([id.Size]byte, bool) 
 	}
 	e.Expires = now.Add(t.ttl)
 	return to, true
+}
+
+// Remove deletes a route.
+func (t *Table) Remove(routeID uint64) {
+	t.mu.Lock()
+	delete(t.m, routeID)
+	t.mu.Unlock()
 }
 
 // Len reports the number of routes, including expired ones not yet collected.

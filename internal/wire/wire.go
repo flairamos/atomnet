@@ -52,12 +52,16 @@ const (
 	TypeData    Type = 0x22
 	TypeReject  Type = 0x23
 
-	TypePeerAnnounce Type = 0x30
-	TypePeerSyncReq  Type = 0x31
-	TypePeerSyncRsp  Type = 0x32
-	TypePeerPing     Type = 0x33
-	TypePeerPong     Type = 0x34
-	TypePeerBye      Type = 0x35
+	TypePeerAnnounce  Type = 0x30
+	TypePeerSyncReq   Type = 0x31
+	TypePeerSyncRsp   Type = 0x32
+	TypePeerPing      Type = 0x33
+	TypePeerPong      Type = 0x34
+	TypePeerBye       Type = 0x35
+	TypePeerHello     Type = 0x36
+	TypePeerRef       Type = 0x37
+	TypePeerChallenge Type = 0x38
+	TypePeerAuth      Type = 0x39
 
 	TypeFileOffer Type = 0x40
 	TypeFileGet   Type = 0x41
@@ -98,6 +102,14 @@ func (t Type) String() string {
 		return "PEER_PONG"
 	case TypePeerBye:
 		return "PEER_BYE"
+	case TypePeerHello:
+		return "PEER_HELLO"
+	case TypePeerRef:
+		return "PEER_REF"
+	case TypePeerChallenge:
+		return "PEER_CHALLENGE"
+	case TypePeerAuth:
+		return "PEER_AUTH"
 	case TypeFileOffer:
 		return "FILE_OFFER"
 	case TypeFileGet:
@@ -152,11 +164,16 @@ func ParseHeader(b []byte) (Header, error) {
 
 // Build creates a complete packet.
 func Build(t Type, routeID uint64, seq uint32, payload []byte) ([]byte, error) {
+	return BuildTTL(t, routeID, seq, 0, payload)
+}
+
+// BuildTTL creates a complete packet with an explicit hop limit.
+func BuildTTL(t Type, routeID uint64, seq uint32, ttl uint8, payload []byte) ([]byte, error) {
 	if len(payload) > MaxPayload {
 		return nil, fmt.Errorf("wire: payload %d exceeds %d", len(payload), MaxPayload)
 	}
 	buf := make([]byte, HeaderSize+len(payload))
-	h := Header{Ver: Version, Type: t, ID: routeID, Seq: seq}
+	h := Header{Ver: Version, Type: t, TTL: ttl, ID: routeID, Seq: seq}
 	h.MarshalTo(buf)
 	copy(buf[HeaderSize:], payload)
 	return buf, nil
@@ -387,4 +404,218 @@ func ParseReject(b []byte) (Reject, error) {
 		return Reject{}, errors.New("wire: short REJECT")
 	}
 	return Reject{Reason: b[0]}, nil
+}
+
+const maxAddrLen = 128
+
+func appendString(dst []byte, s string) []byte {
+	if len(s) > maxAddrLen {
+		s = s[:maxAddrLen]
+	}
+	dst = append(dst, byte(len(s)))
+	return append(dst, s...)
+}
+
+func readString(b []byte, off int) (string, int, error) {
+	if off >= len(b) {
+		return "", off, errors.New("wire: short string")
+	}
+	n := int(b[off])
+	off++
+	if off+n > len(b) {
+		return "", off, errors.New("wire: truncated string")
+	}
+	return string(b[off : off+n]), off + n, nil
+}
+
+// PeerHello announces a relay's own reachable addresses.
+type PeerHello struct {
+	DeviceAddr string
+	PeerAddr   string
+	Epoch      uint64
+}
+
+// Marshal encodes the payload.
+func (h PeerHello) Marshal() []byte {
+	b := make([]byte, 0, 2+maxAddrLen+8)
+	b = appendString(b, h.DeviceAddr)
+	b = appendString(b, h.PeerAddr)
+	var epoch [8]byte
+	binary.BigEndian.PutUint64(epoch[:], h.Epoch)
+	return append(b, epoch[:]...)
+}
+
+// ParsePeerHello decodes the payload.
+func ParsePeerHello(b []byte) (PeerHello, error) {
+	var h PeerHello
+	device, off, err := readString(b, 0)
+	if err != nil {
+		return h, err
+	}
+	peer, off, err := readString(b, off)
+	if err != nil {
+		return h, err
+	}
+	if off+8 > len(b) {
+		return h, errors.New("wire: short PEER_HELLO")
+	}
+	h.DeviceAddr = device
+	h.PeerAddr = peer
+	h.Epoch = binary.BigEndian.Uint64(b[off : off+8])
+	return h, nil
+}
+
+// PeerRef advertises another relay known to the sender.
+type PeerRef struct {
+	ID         [32]byte
+	DeviceAddr string
+	PeerAddr   string
+	Hops       uint8
+}
+
+// Marshal encodes the payload.
+func (r PeerRef) Marshal() []byte {
+	b := make([]byte, 0, 32+2+maxAddrLen+1)
+	b = append(b, r.ID[:]...)
+	b = appendString(b, r.DeviceAddr)
+	b = appendString(b, r.PeerAddr)
+	return append(b, r.Hops)
+}
+
+// ParsePeerRef decodes the payload.
+func ParsePeerRef(b []byte) (PeerRef, error) {
+	var r PeerRef
+	if len(b) < 32 {
+		return r, errors.New("wire: short PEER_REF")
+	}
+	copy(r.ID[:], b[:32])
+	device, off, err := readString(b, 32)
+	if err != nil {
+		return r, err
+	}
+	peer, off, err := readString(b, off)
+	if err != nil {
+		return r, err
+	}
+	if off >= len(b) {
+		return r, errors.New("wire: short PEER_REF hops")
+	}
+	r.DeviceAddr = device
+	r.PeerAddr = peer
+	r.Hops = b[off]
+	return r, nil
+}
+
+// PeerPing carries a nonce that the peer echoes in PeerPong.
+type PeerPing struct{ Nonce uint64 }
+
+// Marshal encodes the payload.
+func (p PeerPing) Marshal() []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, p.Nonce)
+	return b
+}
+
+// ParsePeerPing decodes the payload.
+func ParsePeerPing(b []byte) (PeerPing, error) {
+	if len(b) < 8 {
+		return PeerPing{}, errors.New("wire: short PEER_PING")
+	}
+	return PeerPing{Nonce: binary.BigEndian.Uint64(b[:8])}, nil
+}
+
+// PeerPong answers a ping and reports rough load as 0-100.
+type PeerPong struct {
+	Nonce uint64
+	Load  uint8
+}
+
+// Marshal encodes the payload.
+func (p PeerPong) Marshal() []byte {
+	b := make([]byte, 9)
+	binary.BigEndian.PutUint64(b[:8], p.Nonce)
+	b[8] = p.Load
+	return b
+}
+
+// ParsePeerPong decodes the payload.
+func ParsePeerPong(b []byte) (PeerPong, error) {
+	if len(b) < 9 {
+		return PeerPong{}, errors.New("wire: short PEER_PONG")
+	}
+	return PeerPong{Nonce: binary.BigEndian.Uint64(b[:8]), Load: b[8]}, nil
+}
+
+// PeerBye announces a graceful shutdown.
+type PeerBye struct{ ID [32]byte }
+
+// Marshal encodes the payload.
+func (b PeerBye) Marshal() []byte { return append([]byte(nil), b.ID[:]...) }
+
+// ParsePeerBye decodes the payload.
+func ParsePeerBye(b []byte) (PeerBye, error) {
+	var bye PeerBye
+	if len(b) < 32 {
+		return bye, errors.New("wire: short PEER_BYE")
+	}
+	copy(bye.ID[:], b[:32])
+	return bye, nil
+}
+
+// PeerChallenge is sent by the accepting relay before it trusts the dialer.
+type PeerChallenge struct{ Nonce [8]byte }
+
+// Marshal encodes the payload.
+func (c PeerChallenge) Marshal() []byte { return append([]byte(nil), c.Nonce[:]...) }
+
+// ParsePeerChallenge decodes the payload.
+func ParsePeerChallenge(b []byte) (PeerChallenge, error) {
+	var c PeerChallenge
+	if len(b) < 8 {
+		return c, errors.New("wire: short PEER_CHALLENGE")
+	}
+	copy(c.Nonce[:], b[:8])
+	return c, nil
+}
+
+// PeerAuth proves the dialer holds the certificate private key for its
+// configured fingerprint. Cert is a self signed DER certificate.
+type PeerAuth struct {
+	Cert  []byte
+	Nonce [8]byte
+	Sig   []byte
+}
+
+// Marshal encodes the payload.
+func (a PeerAuth) Marshal() []byte {
+	b := make([]byte, 0, 2+len(a.Cert)+8+2+len(a.Sig))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(a.Cert)))
+	b = append(b, a.Cert...)
+	b = append(b, a.Nonce[:]...)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(a.Sig)))
+	return append(b, a.Sig...)
+}
+
+// ParsePeerAuth decodes the payload.
+func ParsePeerAuth(b []byte) (PeerAuth, error) {
+	var a PeerAuth
+	if len(b) < 2 {
+		return a, errors.New("wire: short PEER_AUTH")
+	}
+	certLen := int(binary.BigEndian.Uint16(b[:2]))
+	off := 2
+	if off+certLen+8+2 > len(b) {
+		return a, errors.New("wire: truncated PEER_AUTH certificate")
+	}
+	a.Cert = b[off : off+certLen]
+	off += certLen
+	copy(a.Nonce[:], b[off:off+8])
+	off += 8
+	sigLen := int(binary.BigEndian.Uint16(b[off : off+2]))
+	off += 2
+	if off+sigLen > len(b) {
+		return a, errors.New("wire: truncated PEER_AUTH signature")
+	}
+	a.Sig = b[off : off+sigLen]
+	return a, nil
 }

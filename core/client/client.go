@@ -32,6 +32,9 @@ const (
 // ErrClosed is returned once the client has shut down.
 var ErrClosed = errors.New("client: closed")
 
+// ErrOffline is returned when the relay has no registration for the peer.
+var ErrOffline = errors.New("client: peer is offline")
+
 // Session is an established end-to-end channel with a peer.
 type Session struct {
 	secure  *secure.Session
@@ -48,13 +51,18 @@ type Client struct {
 	link  *link.Link
 	log   *slog.Logger
 
-	mu         sync.Mutex
-	sessions   map[uint64]*Session
-	byPeer     map[[id.Size]byte]*Session
-	lookupWait map[uint64]chan bool
-	ackWait    map[uint64]chan []byte
-	onMessage  func(peer identity.Contact, text string)
-	onSession  func(peer identity.Contact)
+	mu          sync.Mutex
+	sessions    map[uint64]*Session
+	byPeer      map[[id.Size]byte]*Session
+	lookupWait  map[uint64]chan bool
+	ackWait     map[uint64]chan []byte
+	onMessage   func(peer identity.Contact, text string)
+	onSession   func(peer identity.Contact)
+	onFileOffer func(s *Session, offer FileOffer)
+
+	filesMu sync.Mutex
+	sends   map[uint64]*sendFileState
+	recvs   map[uint64]*recvFileState
 
 	registered chan struct{}
 	regOnce    sync.Once
@@ -87,6 +95,8 @@ func Dial(ctx context.Context, relayAddr, fingerprint string, ident *identity.Id
 		byPeer:     make(map[[id.Size]byte]*Session),
 		lookupWait: make(map[uint64]chan bool),
 		ackWait:    make(map[uint64]chan []byte),
+		sends:      make(map[uint64]*sendFileState),
+		recvs:      make(map[uint64]*recvFileState),
 		registered: make(chan struct{}),
 		closed:     make(chan struct{}),
 	}
@@ -284,16 +294,29 @@ func (c *Client) handleData(h wire.Header, payload []byte) {
 		c.log.Debug("data decrypt failed", "err", err)
 		return
 	}
-	if len(plaintext) < 9 || plaintext[0] != kindText {
+	if len(plaintext) < 1 {
 		return
 	}
-	text := string(plaintext[9:])
-
-	c.mu.Lock()
-	cb := c.onMessage
-	c.mu.Unlock()
-	if cb != nil {
-		cb(sess.peer, text)
+	switch plaintext[0] {
+	case kindText:
+		if len(plaintext) < 9 {
+			return
+		}
+		text := string(plaintext[9:])
+		c.mu.Lock()
+		cb := c.onMessage
+		c.mu.Unlock()
+		if cb != nil {
+			cb(sess.peer, text)
+		}
+	case kindFileOffer:
+		c.handleFileOffer(sess, plaintext)
+	case kindFileGet:
+		c.handleFileGet(sess, plaintext)
+	case kindFileChunk:
+		c.handleFileChunk(sess, plaintext)
+	case kindFileDone:
+		c.handleFileDone(plaintext)
 	}
 }
 
@@ -303,7 +326,10 @@ func (c *Client) Lookup(ctx context.Context, target [id.Size]byte) (bool, error)
 	if err != nil {
 		return false, err
 	}
+	return c.lookupOn(ctx, routeID, target)
+}
 
+func (c *Client) lookupOn(ctx context.Context, routeID uint64, target [id.Size]byte) (bool, error) {
 	ch := make(chan bool, 1)
 	c.mu.Lock()
 	c.lookupWait[routeID] = ch
@@ -318,7 +344,7 @@ func (c *Client) Lookup(ctx context.Context, target [id.Size]byte) (bool, error)
 	if _, err := rand.Read(lookup.Nonce[:]); err != nil {
 		return false, err
 	}
-	if err := c.send(wire.TypeLookup, routeID, lookup.Marshal()); err != nil {
+	if err := c.sendTTL(wire.TypeLookup, routeID, 1, lookup.Marshal()); err != nil {
 		return false, err
 	}
 
@@ -333,10 +359,21 @@ func (c *Client) Lookup(ctx context.Context, target [id.Size]byte) (bool, error)
 }
 
 // OpenSession performs the Noise handshake with peer and returns the session.
+//
+// It first looks the peer up using the same route id that the handshake will
+// use, so every relay on the path installs a route before OPEN arrives.
 func (c *Client) OpenSession(ctx context.Context, peer identity.Contact) (*Session, error) {
 	routeID, err := randomID()
 	if err != nil {
 		return nil, err
+	}
+
+	online, err := c.lookupOn(ctx, routeID, peer.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if !online {
+		return nil, ErrOffline
 	}
 
 	prologue := secure.Prologue(routeID, c.ident.DeviceID(), peer.DeviceID)
@@ -411,15 +448,7 @@ func (c *Client) SendText(s *Session, text string) error {
 	copy(plaintext[1:9], msgID)
 	copy(plaintext[9:], text)
 
-	seq, ciphertext, err := s.secure.Seal(plaintext)
-	if err != nil {
-		return err
-	}
-	packet, err := wire.Build(wire.TypeData, s.routeID, seq, ciphertext)
-	if err != nil {
-		return err
-	}
-	return c.link.Send(packet)
+	return c.sendEnvelope(s, plaintext)
 }
 
 // SessionFor returns the live session with a device, if any.
@@ -474,7 +503,11 @@ func (c *Client) resolveAck(routeID uint64, payload []byte) {
 }
 
 func (c *Client) send(t wire.Type, routeID uint64, payload []byte) error {
-	packet, err := wire.Build(t, routeID, 0, payload)
+	return c.sendTTL(t, routeID, 0, payload)
+}
+
+func (c *Client) sendTTL(t wire.Type, routeID uint64, ttl uint8, payload []byte) error {
+	packet, err := wire.BuildTTL(t, routeID, 0, ttl, payload)
 	if err != nil {
 		return err
 	}

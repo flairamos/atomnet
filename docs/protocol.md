@@ -35,8 +35,14 @@
 | 0x21 | OPEN_ACK | 客户端→中继→客户端 | 端到端握手应答 |
 | 0x22 | DATA | 双向 | 端到端密文 |
 | 0x23 | REJECT | 客户端→中继→客户端 | 拒收 |
-| 0x30–0x35 | PEER_* | 中继↔中继 | 联邦控制，见 federation.md（未实现） |
-| 0x40–0x42 | FILE_* | 双向 | 文件拉块（未实现） |
+| 0x30 | PEER_PING | 中继↔中继 | 心跳 |
+| 0x31 | PEER_PONG | 中继↔中继 | 心跳应答 |
+| 0x32 | PEER_BYE | 中继↔中继 | 优雅下线 |
+| 0x36 | PEER_HELLO | 中继↔中继 | 通告自身地址 |
+| 0x37 | PEER_REF | 中继↔中继 | 通告已知的其他中继 |
+| 0x38 | PEER_CHALLENGE | 接受方→拨号方 | 认证挑战 |
+| 0x39 | PEER_AUTH | 拨号方→接受方 | 证书 + 签名应答 |
+| 0x40–0x42 | FILE_* | 双向 | 保留类型；文件传输实际走 DATA 内的应用层消息，见 §4.11 |
 
 ## 4. 消息定义
 
@@ -72,7 +78,11 @@ nonce  [8]
 ```
 
 中继在本地表中命中：安装 `route(id) = (发起方, 目标)`，回 `FOUND`。
-未命中：回 `NOT_FOUND`。多跳转发见 federation.md。
+
+未命中且报文头 `ttl > 0` 且存在对等体：把 `ttl-1` 后转发给所有已验证的对等体（不回发给来源），并登记 `pending[id]` 等待应答。
+未命中且无处可转：回 `NOT_FOUND`。
+
+客户端发起的查询固定 `ttl = 1`，因此最多允许一跳中继转发。路径上的中继通过"不回发给来源"避免两台中继之间来回反弹。
 
 ### 4.4 FOUND
 
@@ -129,6 +139,49 @@ reason [1]
 ```
 
 中继收到后转发给会话对端，并删除该 `id` 的路由。
+
+### 4.10 中继间消息
+
+中继之间的连接也是 DTLS，但**不启用客户端证书**：DTLS 只用来加密和让拨号方验证接受方的证书指纹；拨号方的身份由下面的挑战-应答证明。
+
+| 消息 | 载荷 | 说明 |
+|---|---|---|
+| PEER_CHALLENGE | `nonce [8]` | 接受方在连接建立后立即发送 |
+| PEER_AUTH | `cert_len u16 ‖ cert_der ‖ nonce [8] ‖ sig_len u16 ‖ sig` | 拨号方用自己的证书私钥对 `nonce ‖ 自己的指纹` 做 ECDSA-SHA256 签名 |
+| PEER_HELLO | `device_addr ‖ peer_addr ‖ epoch u64` | 通告自己两个监听地址 |
+| PEER_REF | `relay_id [32] ‖ device_addr ‖ peer_addr ‖ hops u8` | 通告已知的其他中继（仅用于发现，不自动建链） |
+| PEER_PING / PONG | `nonce u64 [‖ load u8]` | 10s 心跳 |
+| PEER_BYE | `relay_id [32]` | 优雅下线 |
+
+认证流程：
+
+```
+接受方                         拨号方
+  │── PEER_CHALLENGE(nonce) ──►│
+  │◄─ PEER_AUTH(cert, nonce,   │
+  │             sig) ──────────│
+  │ 校验指纹在配置中             │
+  │ 校验签名 = nonce‖拨号方指纹  │
+  │ 标记 verified               │
+  │── PEER_HELLO + PEER_REF ──►│
+  │◄─ PEER_HELLO + PEER_REF ───│  拨号方收到 HELLO 后也标记 verified
+```
+
+两边的 `verified` 都置位后才允许转发业务报文；10s 内未完成认证的连接会被关闭。
+
+### 4.11 应用层消息（DATA 内）
+
+`DATA` 的明文以 1 字节 `kind` 开头：
+
+| kind | 名称 | 载荷 |
+|---|---|---|
+| 1 | 文字 | `msg_id u64 ‖ utf8` |
+| 2 | FILE_OFFER | `file_id u64 ‖ size u64 ‖ chunk u16 ‖ sha256 [32] ‖ name_len u8 ‖ name` |
+| 3 | FILE_GET | `file_id u64 ‖ index u32` |
+| 4 | FILE_CHUNK | `file_id u64 ‖ index u32 ‖ data` |
+| 5 | FILE_DONE | `file_id u64` |
+
+文件传输是接收方驱动的拉块：接收方按窗口 8 发 `FILE_GET`，500ms 未收到就重发；收齐后校验 SHA-256，再发 `FILE_DONE`。中继只转发这些 DATA，不缓存、不落盘。
 
 ## 5. 流程
 

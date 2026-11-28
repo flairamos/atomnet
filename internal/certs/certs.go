@@ -43,6 +43,33 @@ func Fingerprint(der []byte) string {
 	return b.String()
 }
 
+// FingerprintBytes returns the raw SHA-256 digest of DER bytes.
+func FingerprintBytes(der []byte) [32]byte {
+	return sha256.Sum256(der)
+}
+
+// ParseFingerprint converts a colon separated hex fingerprint into raw bytes.
+func ParseFingerprint(s string) ([32]byte, error) {
+	var out [32]byte
+
+	clean := strings.Map(func(r rune) rune {
+		switch r {
+		case ':', ' ', '-', '\t', '\n', '\r':
+			return -1
+		}
+		return r
+	}, s)
+	raw, err := hex.DecodeString(clean)
+	if err != nil {
+		return out, fmt.Errorf("certs: parse fingerprint: %w", err)
+	}
+	if len(raw) != len(out) {
+		return out, fmt.Errorf("certs: fingerprint must be %d bytes, got %d", len(out), len(raw))
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
 // ShortFingerprint returns the first 8 bytes of the certificate fingerprint.
 // This is what fits in a FOUND packet's RelayID field.
 func ShortFingerprint(fp string) ([8]byte, error) {
@@ -180,4 +207,31 @@ func VerifyPinned(fingerprint string) func(rawCerts [][]byte, _ [][]*x509.Certif
 		}
 		return nil
 	}
+}
+
+// Sign signs msg with the private key of cert.
+func Sign(cert tls.Certificate, msg []byte) ([]byte, error) {
+	key, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("certs: certificate key is not ECDSA")
+	}
+	digest := sha256.Sum256(msg)
+	return ecdsa.SignASN1(rand.Reader, key, digest[:])
+}
+
+// Verify checks a signature produced by Sign against a DER certificate.
+func Verify(certDER, msg, sig []byte) error {
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return fmt.Errorf("certs: parse peer certificate: %w", err)
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		return errors.New("certs: peer certificate key is not ECDSA")
+	}
+	digest := sha256.Sum256(msg)
+	if !ecdsa.VerifyASN1(pub, digest[:], sig) {
+		return errors.New("certs: signature verification failed")
+	}
+	return nil
 }

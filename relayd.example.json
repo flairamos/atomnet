@@ -1,5 +1,6 @@
 {
   "listen": "0.0.0.0:4433",
+  "peer_listen": "0.0.0.0:4434",
   "cert_file": "relay.crt",
   "key_file": "relay.key",
   "peers": [],
