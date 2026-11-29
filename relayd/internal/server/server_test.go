@@ -32,6 +32,7 @@ func newTestServer(t *testing.T) (*Server, string) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Listen = "127.0.0.1:0"
+	cfg.PeerListen = "127.0.0.1:0"
 	cfg.CertFile = filepath.Join(dir, "relay.crt")
 	cfg.KeyFile = filepath.Join(dir, "relay.key")
 	cfg.Limits.MaxConnsPerIP = 64

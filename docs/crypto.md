@@ -37,10 +37,11 @@ device_id = base32( blake2b-256(ed_pub)[0:16] ‖ checksum4 )
 - 仍然是 DTLS，但**不使用 DTLS 客户端证书**，只让拨号方校验接受方的证书指纹。
 - 拨号方的身份由应用层挑战-应答证明：
   1. 接受方发 `PEER_CHALLENGE{nonce}`；
-  2. 拨号方回 `PEER_AUTH{cert, nonce, sig}`，`sig = ECDSA-SHA256(nonce ‖ 拨号方指纹)`；
-  3. 接受方校验证书指纹在配置中、签名有效，才把对等体标记为 `verified`。
-- 只有 `verified` 的对等体参与路由；10 秒内未完成认证会被断开。
-- 签名绑定挑战 nonce，跨连接重放无效。
+  2. 拨号方回 `PEER_AUTH{cert, nonce, sig}`，`sig = ECDSA-SHA256(nonce ‖ 拨号方指纹 ‖ 接受方指纹)`；
+  3. 接受方校验 `nonce` 与本连接发出的 challenge 一致、证书指纹在配置中、签名有效（签名绑定了接受方自己的指纹），才把对等体标记为 `verified`。
+- 只有**拨号方**应答挑战；接受方不应答，避免成为任意 nonce 的签名预言机。
+- 只有 `verified` 的对等体参与路由；10 秒内未完成认证会被断开。认证完成前的 `PEER_HELLO`/`PEER_REF` 与业务报文一律丢弃。
+- 签名绑定本次连接随机生成的挑战 nonce，跨连接重放无效。
 
 **为什么不用 mTLS**：`pion/dtls` 的客户端证书握手在本地复现时无法完成（服务端等不到收尾报文）。挑战-应答用同一套证书私钥完成了双向认证，且复用已经稳定的服务器认证路径。
 

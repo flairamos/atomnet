@@ -80,9 +80,11 @@ nonce  [8]
 中继在本地表中命中：安装 `route(id) = (发起方, 目标)`，回 `FOUND`。
 
 未命中且报文头 `ttl > 0` 且存在对等体：把 `ttl-1` 后转发给所有已验证的对等体（不回发给来源），并登记 `pending[id]` 等待应答。
+`pending` 保存原查询的 `target`、`nonce` 和接收转发的对端集合；只有集合内的对端才能应答，且 `FOUND`/`NOT_FOUND` 的 `target` 与 `nonce` 必须和原查询一致。
+收到一个 `FOUND` 立即安装路由并回传；只有所有对端都回了 `NOT_FOUND`，或 1.5s 超时，才回 `NOT_FOUND`。一个快的"未命中"不能覆盖另一个对端的"命中"。
 未命中且无处可转：回 `NOT_FOUND`。
 
-客户端发起的查询固定 `ttl = 1`，因此最多允许一跳中继转发。路径上的中继通过"不回发给来源"避免两台中继之间来回反弹。
+客户端发起的查询固定 `ttl = 1`，因此最多允许一跳中继转发。中继收到查询后会把这个值收敛到 1，防止伪造的超大 TTL 在联邦中递归扩散。路径上的中继通过"不回发给来源"避免两台中继之间来回反弹。
 
 ### 4.4 FOUND
 
@@ -147,7 +149,7 @@ reason [1]
 | 消息 | 载荷 | 说明 |
 |---|---|---|
 | PEER_CHALLENGE | `nonce [8]` | 接受方在连接建立后立即发送 |
-| PEER_AUTH | `cert_len u16 ‖ cert_der ‖ nonce [8] ‖ sig_len u16 ‖ sig` | 拨号方用自己的证书私钥对 `nonce ‖ 自己的指纹` 做 ECDSA-SHA256 签名 |
+| PEER_AUTH | `cert_len u16 ‖ cert_der ‖ nonce [8] ‖ sig_len u16 ‖ sig` | 拨号方用自己的证书私钥对 `nonce ‖ 自己的指纹 ‖ 接受方指纹` 做 ECDSA-SHA256 签名 |
 | PEER_HELLO | `device_addr ‖ peer_addr ‖ epoch u64` | 通告自己两个监听地址 |
 | PEER_REF | `relay_id [32] ‖ device_addr ‖ peer_addr ‖ hops u8` | 通告已知的其他中继（仅用于发现，不自动建链） |
 | PEER_PING / PONG | `nonce u64 [‖ load u8]` | 10s 心跳 |
@@ -160,14 +162,23 @@ reason [1]
   │── PEER_CHALLENGE(nonce) ──►│
   │◄─ PEER_AUTH(cert, nonce,   │
   │             sig) ──────────│
+  │ 校验 nonce 与本连接发出的一致 │
   │ 校验指纹在配置中             │
   │ 校验签名 = nonce‖拨号方指纹  │
+  │            ‖接受方指纹       │
   │ 标记 verified               │
   │── PEER_HELLO + PEER_REF ──►│
-  │◄─ PEER_HELLO + PEER_REF ───│  拨号方收到 HELLO 后也标记 verified
+  │◄─ PEER_HELLO + PEER_REF ───│  拨号方已由 DTLS 指纹认证，收到后回送通告
 ```
 
 两边的 `verified` 都置位后才允许转发业务报文；10s 内未完成认证的连接会被关闭。
+
+补充约束：
+
+- 只有**拨号方**应答 `PEER_CHALLENGE`，**接受方**只校验 `PEER_AUTH`。接受方不应答挑战，否则会变成任意 nonce 的签名预言机。
+- `PEER_AUTH.nonce` 必须等于本连接刚发出的 challenge；仅校验签名不足以阻止重放。
+- 签名必须同时绑定**接受方指纹**。否则一个被信任的恶意对等体可以先向目标中继索取 challenge，再让被冒充者在一条发往自己的链路上签同一个 nonce，从而跨中继重放。
+- 认证完成前，`PEER_HELLO`、`PEER_REF`、查找和转发报文一律丢弃。
 
 ### 4.11 应用层消息（DATA 内）
 

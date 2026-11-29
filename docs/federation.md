@@ -48,11 +48,13 @@
 
 1. 拨号方用配置里的指纹校验接受方证书（`InsecureSkipVerify` + 指纹比对）。
 2. 接受方发送 `PEER_CHALLENGE{nonce}`。
-3. 拨号方回 `PEER_AUTH{cert, nonce, sig}`，`sig = ECDSA-SHA256(nonce ‖ 拨号方指纹)`。
-4. 接受方校验：证书指纹在配置里、签名有效 → 标记 `verified`。
-5. 接受方发送 `PEER_HELLO` + `PEER_REF`；拨号方收到后也标记 `verified`。
+3. 拨号方回 `PEER_AUTH{cert, nonce, sig}`，`sig = ECDSA-SHA256(nonce ‖ 拨号方指纹 ‖ 接受方指纹)`。
+4. 接受方校验：`nonce` 与本连接发出的 challenge 完全一致、证书指纹在配置里、签名有效（含接受方自己的指纹）→ 标记 `verified`。
+5. 接受方发送 `PEER_HELLO` + `PEER_REF`；拨号方在 DTLS 阶段已通过固定的接受方指纹完成认证，收到 `PEER_HELLO` 后回送自己的通告。
 
-只有 `verified` 的对等体才参与转发；10 秒内未完成认证的连接会被关闭。
+只有拨号方应答挑战，接受方只负责校验。认证完成前不接受 `PEER_HELLO`/`PEER_REF`、查找或转发报文；只有 `verified` 的对等体才参与转发；10 秒内未完成认证的连接会被关闭。
+
+> 升级提示：签名内容包含接受方指纹，旧版本中继不会通过新版本的认证。升级联邦时请把所有中继一起升级，否则旧连接会反复认证失败并按退避重连。
 
 **为什么不用 mTLS**：`pion/dtls` 的客户端证书握手在本地复现时无法收敛（服务端一直等不到完成），而上面的挑战-应答用同一套证书私钥完成了同等强度的双向认证，且复用了已经验证可用的"服务器认证"路径。
 
@@ -73,9 +75,9 @@
 ### 3.1 数据
 
 ```
-LocalReg : device_id -> { conn, last_seen }          TTL 30s
-pending  : route_id  -> { upstream, expires }         1.5s
-route    : route_id  -> { sideA, sideB, expires }     60s
+LocalReg : device_id -> { conn, last_seen }              TTL 30s
+pending  : route_id  -> { upstream, target, nonce, 对端集合, expires }  1.5s
+route    : route_id  -> { sideA, sideB, expires }        60s
 ```
 
 `side` 要么是本机设备（`device_id`），要么是一个对等体（证书指纹）。
@@ -85,14 +87,14 @@ route    : route_id  -> { sideA, sideB, expires }     60s
 ```
 A → R1 : LOOKUP{target=B, id=r1, ttl=1}
 R1 本地命中          → 安装 route(r1, A, B) → FOUND
-R1 未命中且有对等体  → 登记 pending[r1]=A
+R1 未命中且有对等体  → 登记 pending[r1]=A（含 target/nonce/对端集合）
                        id 不变、ttl-1 后转发给所有已验证对等体（不回发来源）
 R2 本地命中          → 安装 route(r1, R1, B) → FOUND
-R1 收到 FOUND        → 安装 route(r1, A, R2) → 转发给 A
-全部超时（1.5s）或都未命中 → NOT_FOUND
+R1 收到匹配的 FOUND  → 安装 route(r1, A, R2) → 转发给 A
+所有对端都回 NOT_FOUND 或 1.5s 超时 → NOT_FOUND
 ```
 
-因为客户端的 `ttl=1`，`R2` 转发时 `ttl=0`，不会再扩散。
+应答必须来自被转发的对端，且 `target`/`nonce` 与原查询一致。因为客户端的 `ttl=1`，`R2` 转发时 `ttl=0`，不会再扩散；中继会把网络里收到的大于 1 的 TTL 收敛为 1，避免伪造 TTL 造成放大。
 
 ### 3.3 会话
 
@@ -117,7 +119,7 @@ v1 没有实现在线结果缓存：每次会话建立都做一次查找（一�
 | 对等体重启 | 拨号方自动重连；在线表清空，设备需重新注册 |
 | 两台中继都连不上 | 查找只在本地进行，跨区不可达 |
 | 目标在查找后瞬间下线 | `OPEN`/`DATA` 落空，按无保证语义直接丢弃 |
-| 恶意对等体 | 无法冒充其他中继（没有对应证书私钥）；可引入自己控制的新中继，由运营者白名单约束 |
+| 恶意对等体 | 无法冒充其他中继（没有私钥；每次 challenge 随机且应答必须匹配）；可引入自己控制的新中继，由运营者白名单约束 |
 
 ---
 

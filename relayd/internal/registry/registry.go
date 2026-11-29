@@ -11,6 +11,10 @@ import (
 	"atomnet/internal/id"
 )
 
+// writeTimeout bounds one write so a wedged DTLS connection cannot block the
+// forwarding path indefinitely.
+const writeTimeout = 5 * time.Second
+
 // Conn wraps a DTLS connection so that concurrent writers are serialised and
 // the device bound to the connection is available to the forwarding path.
 type Conn struct {
@@ -44,6 +48,7 @@ func (c *Conn) Device() [id.Size]byte {
 func (c *Conn) WritePacket(b []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := c.Conn.Write(b)
 	return err
 }
@@ -99,6 +104,22 @@ func (r *Registry) Touch(dev [id.Size]byte, c *Conn) bool {
 		return false
 	}
 	e.LastSeen = r.now()
+	return true
+}
+
+// Refresh re-inserts e if its device is absent, or refreshes it when it is
+// still bound to e.Conn. It refuses to displace another connection. This lets
+// a live, already-authenticated connection recover after its entry was
+// collected for missing a keepalive window.
+func (r *Registry) Refresh(e *Entry) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if cur, ok := r.m[e.Device]; ok && cur.Conn != e.Conn {
+		return false
+	}
+	e.LastSeen = r.now()
+	r.m[e.Device] = e
 	return true
 }
 

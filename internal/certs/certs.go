@@ -31,7 +31,10 @@ const Validity = 10 * 365 * 24 * time.Hour
 // Fingerprint returns the SHA-256 of DER bytes as colon separated upper case
 // hex, which is the form users copy into configuration files.
 func Fingerprint(der []byte) string {
-	sum := sha256.Sum256(der)
+	return formatDigest(sha256.Sum256(der))
+}
+
+func formatDigest(sum [32]byte) string {
 	hexStr := strings.ToUpper(hex.EncodeToString(sum[:]))
 	var b strings.Builder
 	for i := 0; i < len(hexStr); i += 2 {
@@ -74,14 +77,9 @@ func ParseFingerprint(s string) ([32]byte, error) {
 // This is what fits in a FOUND packet's RelayID field.
 func ShortFingerprint(fp string) ([8]byte, error) {
 	var out [8]byte
-	clean := strings.ReplaceAll(fp, ":", "")
-	clean = strings.ReplaceAll(clean, " ", "")
-	raw, err := hex.DecodeString(clean)
+	raw, err := ParseFingerprint(fp)
 	if err != nil {
-		return out, fmt.Errorf("certs: bad fingerprint: %w", err)
-	}
-	if len(raw) < len(out) {
-		return out, errors.New("certs: fingerprint too short")
+		return out, err
 	}
 	copy(out[:], raw[:len(out)])
 	return out, nil
@@ -196,14 +194,20 @@ func Ensure(certFile, keyFile, commonName string) (tls.Certificate, string, bool
 // VerifyPinned returns a DTLS verify callback that accepts exactly one
 // certificate fingerprint. It is used by clients and peer relays.
 func VerifyPinned(fingerprint string) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-	want := strings.ToUpper(strings.ReplaceAll(fingerprint, " ", ""))
+	want, err := ParseFingerprint(fingerprint)
+	if err != nil {
+		return func([][]byte, [][]*x509.Certificate) error {
+			return fmt.Errorf("certs: invalid pinned fingerprint: %w", err)
+		}
+	}
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errors.New("certs: peer presented no certificate")
 		}
-		got := Fingerprint(rawCerts[0])
-		if !strings.EqualFold(got, want) {
-			return fmt.Errorf("certs: certificate fingerprint mismatch: got %s want %s", got, want)
+		got := FingerprintBytes(rawCerts[0])
+		if got != want {
+			return fmt.Errorf("certs: certificate fingerprint mismatch: got %s want %s",
+				formatDigest(got), formatDigest(want))
 		}
 		return nil
 	}

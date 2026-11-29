@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -41,13 +42,30 @@ const (
 	lookupTimeout        = 1500 * time.Millisecond
 	peerRefTTL           = 10 * time.Minute
 	peerDialMaxBackoff   = 10 * time.Second
+
+	// maxLookupTTL keeps a LOOKUP from spreading beyond the single relay hop
+	// this federation version supports. Clamping the value received from the
+	// network also stops a forged TTL=255 packet from fanning out recursively.
+	maxLookupTTL = 1
+
+	// Bounds on attacker-controlled in-memory tables.
+	maxTopoEntries    = 4096
+	maxPendingLookups = 16384
+	maxPeerConns      = 256
+	maxPendingPeers   = 64
 )
 
 // peerConn is an established link to another relay.
 type peerConn struct {
-	id   [32]byte
-	cfg  config.Peer
-	conn *dtls.Conn
+	id       [32]byte
+	cfg      config.Peer
+	conn     *dtls.Conn
+	outbound bool // we dialed; DTLS pinning already authenticated the peer
+
+	// challenge is the nonce sent to an inbound peer and required in its
+	// PEER_AUTH. It is written before the read loop starts.
+	challenge     [8]byte
+	haveChallenge bool
 
 	mu     sync.Mutex
 	remote string
@@ -79,7 +97,10 @@ type topoEntry struct {
 
 type pendingLookup struct {
 	upstream route.Side
+	target   [id.Size]byte
+	nonce    [8]byte
 	expires  time.Time
+	waiting  map[[32]byte]struct{} // peers whose reply has not arrived yet
 }
 
 // Server is a single relay instance.
@@ -155,7 +176,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		fpBytes:     certs.FingerprintBytes(cert.Certificate[0]),
 		relayID:     relayID,
 		reg:         registry.New(cfg.RegisterTTL()),
-		routes:      route.New(cfg.RouteTTL()),
+		routes:      route.New(cfg.RouteTTL(), routeLimit(cfg)),
 		hs:          ratelimit.New(cfg.Limits.HandshakePerSecondPerIP, cfg.Limits.HandshakeBurstPerIP),
 		pkts:        ratelimit.New(cfg.Limits.PacketsPerSecondPerIP, cfg.Limits.PacketsBurstPerIP),
 		conns:       make(map[*registry.Conn]struct{}),
@@ -171,6 +192,21 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// routeLimit scales the route table with the configured connection budget,
+// with hard bounds so a huge max_conns_total cannot exhaust memory.
+func routeLimit(cfg *config.Config) int {
+	const maxRoutes = 1 << 20
+	n := cfg.Limits.MaxConnsTotal
+	if n > maxRoutes/32 {
+		return maxRoutes
+	}
+	n *= 32
+	if n < 4096 {
+		n = 4096
+	}
+	return n
 }
 
 // SetPeers replaces the configured peer set. Learned topology is untouched.
@@ -191,7 +227,17 @@ func (s *Server) SetPeers(peers []config.Peer) error {
 	}
 	s.peerMu.Lock()
 	s.peerCfgs = parsed
+	var drop []*peerConn
+	for id, pc := range s.peers {
+		if _, ok := parsed[id]; !ok {
+			drop = append(drop, pc)
+		}
+	}
 	s.peerMu.Unlock()
+
+	for _, pc := range drop {
+		_ = pc.conn.Close()
+	}
 	return nil
 }
 
@@ -236,6 +282,7 @@ func (s *Server) Listen() error {
 		dtls.WithCertificates(s.cert),
 		dtls.WithMTU(wire.MaxPacket),
 		dtls.WithFlightInterval(500*time.Millisecond),
+		dtls.WithOnConnectionAttempt(s.onConnectionAttempt),
 	)
 	if err != nil {
 		_ = deviceLn.Close()
@@ -284,16 +331,24 @@ func (s *Server) Close() error {
 			_ = s.peerLn.Close()
 		}
 		s.mu.Lock()
+		conns := make([]*registry.Conn, 0, len(s.conns))
 		for c := range s.conns {
-			_ = c.Close()
+			conns = append(conns, c)
 		}
 		s.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
 
 		s.peerMu.Lock()
-		for _, p := range s.peers {
-			_ = p.conn.Close()
+		peerConns := make([]*peerConn, 0, len(s.peerConns))
+		for p := range s.peerConns {
+			peerConns = append(peerConns, p)
 		}
 		s.peerMu.Unlock()
+		for _, p := range peerConns {
+			_ = p.conn.Close()
+		}
 	})
 	return closeErr
 }
@@ -361,7 +416,8 @@ func (s *Server) shouldDial(peer [32]byte) bool {
 
 func (s *Server) startPeerDials() {
 	s.peerMu.RLock()
-	cfgs := make([]config.Peer, 0, len(s.peerCfgs))
+	configured := len(s.peerCfgs)
+	cfgs := make([]config.Peer, 0, configured)
 	for id, cfg := range s.peerCfgs {
 		if s.shouldDial(id) {
 			cfgs = append(cfgs, cfg)
@@ -372,8 +428,10 @@ func (s *Server) startPeerDials() {
 	for _, cfg := range cfgs {
 		go s.dialPeerLoop(cfg)
 	}
-	s.log.Debug("peer dials started", "count", len(cfgs), "configured", len(s.peerCfgs))
+	s.log.Debug("peer dials started", "count", len(cfgs), "configured", configured)
 }
+
+var errPeerNotConfigured = errors.New("server: peer is no longer configured")
 
 func (s *Server) dialPeerLoop(cfg config.Peer) {
 	backoff := time.Second
@@ -384,6 +442,9 @@ func (s *Server) dialPeerLoop(cfg config.Peer) {
 		s.log.Debug("dialing peer", "addr", cfg.Addr)
 		err := s.dialPeer(cfg)
 		if err == nil {
+			return
+		}
+		if errors.Is(err, errPeerNotConfigured) {
 			return
 		}
 		s.log.Debug("peer dial failed", "addr", cfg.Addr, "err", err)
@@ -399,6 +460,17 @@ func (s *Server) dialPeerLoop(cfg config.Peer) {
 }
 
 func (s *Server) dialPeer(cfg config.Peer) error {
+	id, err := certs.ParseFingerprint(cfg.Fingerprint)
+	if err != nil {
+		return err
+	}
+	s.peerMu.RLock()
+	cur, configured := s.peerCfgs[id]
+	s.peerMu.RUnlock()
+	if !configured || cur.Addr != cfg.Addr {
+		return errPeerNotConfigured
+	}
+
 	raddr, err := net.ResolveUDPAddr("udp", cfg.Addr)
 	if err != nil {
 		return err
@@ -418,12 +490,7 @@ func (s *Server) dialPeer(cfg config.Peer) error {
 		return err
 	}
 
-	fp, err := certs.ParseFingerprint(cfg.Fingerprint)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	return s.adoptPeer(fp, cfg, conn)
+	return s.adoptPeer(id, cfg, conn)
 }
 
 func (s *Server) acceptPeers() {
@@ -443,57 +510,118 @@ func (s *Server) acceptPeers() {
 			continue
 		}
 
-		pc := &peerConn{
-			conn:    dc,
-			remote:  dc.RemoteAddr().String(),
-			created: time.Now(),
-		}
-		pc.touch()
-		s.addPeerConn(pc)
-		go s.readPeer(pc)
-		go s.peerHeartbeat(pc)
-
 		var nonce [8]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			_ = dc.Close()
 			continue
 		}
-		if pkt, err := wire.Build(wire.TypePeerChallenge, 0, 0,
-			wire.PeerChallenge{Nonce: nonce}.Marshal()); err == nil {
-			_ = pc.Send(pkt)
+
+		pc := &peerConn{
+			conn:          dc,
+			remote:        dc.RemoteAddr().String(),
+			created:       time.Now(),
+			challenge:     nonce,
+			haveChallenge: true,
+		}
+		pc.touch()
+		if !s.addPeerConn(pc) {
+			_ = dc.Close()
+			continue
+		}
+		go s.readPeer(pc)
+		go s.peerHeartbeat(pc)
+
+		pkt, err := wire.Build(wire.TypePeerChallenge, 0, 0,
+			wire.PeerChallenge{Nonce: nonce}.Marshal())
+		if err != nil {
+			_ = dc.Close()
+			continue
+		}
+		if err := pc.Send(pkt); err != nil {
+			_ = dc.Close()
 		}
 	}
 }
 
 func (s *Server) adoptPeer(id [32]byte, cfg config.Peer, conn *dtls.Conn) error {
+	s.peerMu.RLock()
+	cur, configured := s.peerCfgs[id]
+	s.peerMu.RUnlock()
+	if !configured || cur.Addr != cfg.Addr {
+		_ = conn.Close()
+		return errPeerNotConfigured
+	}
+
 	pc := &peerConn{
-		id:      id,
-		cfg:     cfg,
-		conn:    conn,
-		remote:  conn.RemoteAddr().String(),
-		created: time.Now(),
+		id:       id,
+		cfg:      cfg,
+		conn:     conn,
+		remote:   conn.RemoteAddr().String(),
+		created:  time.Now(),
+		outbound: true,
 	}
 	pc.touch()
 
-	s.addPeerConn(pc)
+	if !s.addPeerConn(pc) {
+		_ = conn.Close()
+		return errors.New("server: too many peer connections")
+	}
+	// The dialer authenticated the peer through its pinned DTLS certificate,
+	// so no challenge round trip is needed in this direction.
+	s.markVerified(pc)
 	go s.readPeer(pc)
 	go s.peerHeartbeat(pc)
 	return nil
 }
 
-func (s *Server) addPeerConn(pc *peerConn) {
+// addPeerConn registers a peer connection, bounding both total and
+// unauthenticated connections. It reports false when the limit is reached.
+func (s *Server) addPeerConn(pc *peerConn) bool {
 	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+
+	if len(s.peerConns) >= maxPeerConns {
+		return false
+	}
+	if !pc.outbound {
+		pending := 0
+		for p := range s.peerConns {
+			if !p.verified.Load() {
+				pending++
+			}
+		}
+		if pending >= maxPendingPeers {
+			return false
+		}
+	}
 	s.peerConns[pc] = struct{}{}
-	s.peerMu.Unlock()
+	return true
 }
 
 func (s *Server) markVerified(pc *peerConn) {
 	if pc.verified.Swap(true) {
 		return
 	}
+	if pc.id == ([32]byte{}) || s.closed.Load() {
+		_ = pc.conn.Close()
+		return
+	}
+
 	s.peerMu.Lock()
+	// Drop connections whose peer was removed from configuration while the
+	// handshake was in flight.
+	if _, ok := s.peerCfgs[pc.id]; !ok {
+		s.peerMu.Unlock()
+		_ = pc.conn.Close()
+		return
+	}
+	old := s.peers[pc.id]
 	s.peers[pc.id] = pc
 	s.peerMu.Unlock()
+
+	if old != nil && old != pc {
+		_ = old.conn.Close()
+	}
 	s.log.Info("peer verified", "addr", pc.remote, "id", shortID(pc.id))
 }
 
@@ -548,9 +676,21 @@ func (s *Server) sendPeerHello(pc *peerConn) {
 func (s *Server) readPeer(pc *peerConn) {
 	defer func() {
 		s.dropPeer(pc)
-		if pc.id != ([32]byte{}) && s.shouldDial(pc.id) {
+		// Only the dialing side reconnects; the accepting side waits. An
+		// inbound connection has no peer config to dial. Do not dial if a
+		// newer connection for the same peer is already live.
+		if pc.outbound {
 			go func() {
 				time.Sleep(time.Second)
+				if s.closed.Load() {
+					return
+				}
+				s.peerMu.RLock()
+				cur := s.peers[pc.id]
+				s.peerMu.RUnlock()
+				if cur != nil && cur != pc {
+					return
+				}
 				s.dialPeerLoop(pc.cfg)
 			}()
 		}
@@ -579,19 +719,28 @@ func (s *Server) readPeer(pc *peerConn) {
 			continue
 		}
 		payload := wire.Payload(buf[:n])
-		side := route.PeerSide(pc.id)
 
-		if h.Type != wire.TypePeerHello && h.Type != wire.TypePeerRef &&
-			h.Type != wire.TypePeerChallenge && h.Type != wire.TypePeerAuth &&
-			!pc.verified.Load() {
-			continue
-		}
-
+		// The authentication exchange is the only traffic allowed before
+		// verified. Challenge is only meaningful on a connection we dialed,
+		// auth only on one we accepted.
 		switch h.Type {
 		case wire.TypePeerChallenge:
-			s.handlePeerChallenge(pc, payload)
+			if pc.outbound {
+				s.handlePeerChallenge(pc, payload)
+			}
+			continue
 		case wire.TypePeerAuth:
-			s.handlePeerAuth(pc, payload)
+			if !pc.outbound {
+				s.handlePeerAuth(pc, payload)
+			}
+			continue
+		}
+		if !pc.verified.Load() {
+			continue
+		}
+		side := route.PeerSide(pc.id)
+
+		switch h.Type {
 		case wire.TypePeerHello:
 			s.handlePeerHello(pc, payload)
 		case wire.TypePeerRef:
@@ -615,24 +764,39 @@ func (s *Server) readPeer(pc *peerConn) {
 			s.handleLookupReply(side, h, payload, false)
 		case wire.TypeOpen:
 			s.handleOpen(side, h, payload)
-		case wire.TypeOpenAck, wire.TypeData, wire.TypeReject:
+		case wire.TypeOpenAck, wire.TypeData:
 			s.forward(side, h.ID, buf[:n])
+		case wire.TypeReject:
+			s.handleReject(side, h.ID, buf[:n])
 		}
 	}
 }
 
-func authMessage(nonce [8]byte, self [32]byte) []byte {
-	b := make([]byte, 0, 8+32)
+// authMessage binds a challenge response to both relays. The acceptor
+// fingerprint is essential: without it a configured peer could make us sign a
+// nonce that another relay just sent it, and replay that signature to
+// impersonate us there.
+func authMessage(nonce [8]byte, self, peer [32]byte) []byte {
+	b := make([]byte, 0, 8+32+32)
 	b = append(b, nonce[:]...)
-	return append(b, self[:]...)
+	b = append(b, self[:]...)
+	return append(b, peer[:]...)
 }
 
 func (s *Server) handlePeerChallenge(pc *peerConn, payload []byte) {
+	// Only answer challenges on connections this relay initiated, where the
+	// remote side is already authenticated by its pinned DTLS certificate.
+	// Answering on inbound connections would turn the relay into a signing
+	// oracle for arbitrary nonces.
+	if !pc.outbound {
+		return
+	}
 	challenge, err := wire.ParsePeerChallenge(payload)
 	if err != nil {
 		return
 	}
-	sig, err := certs.Sign(s.cert, authMessage(challenge.Nonce, s.fpBytes))
+	// pc.id is the pinned certificate of the peer we dialed.
+	sig, err := certs.Sign(s.cert, authMessage(challenge.Nonce, s.fpBytes, pc.id))
 	if err != nil {
 		return
 	}
@@ -647,8 +811,20 @@ func (s *Server) handlePeerChallenge(pc *peerConn, payload []byte) {
 }
 
 func (s *Server) handlePeerAuth(pc *peerConn, payload []byte) {
+	if pc.outbound || pc.verified.Load() || !pc.haveChallenge {
+		_ = pc.conn.Close()
+		return
+	}
 	auth, err := wire.ParsePeerAuth(payload)
 	if err != nil {
+		_ = pc.conn.Close()
+		return
+	}
+	// The signature must cover the nonce this connection actually sent. Without
+	// this check a captured PeerAuth can be replayed and the sender's identity
+	// stolen.
+	if subtle.ConstantTimeCompare(auth.Nonce[:], pc.challenge[:]) != 1 {
+		s.log.Debug("peer auth: challenge mismatch")
 		_ = pc.conn.Close()
 		return
 	}
@@ -662,7 +838,7 @@ func (s *Server) handlePeerAuth(pc *peerConn, payload []byte) {
 		_ = pc.conn.Close()
 		return
 	}
-	if err := certs.Verify(auth.Cert, authMessage(auth.Nonce, fp), auth.Sig); err != nil {
+	if err := certs.Verify(auth.Cert, authMessage(auth.Nonce, fp, s.fpBytes), auth.Sig); err != nil {
 		s.log.Debug("peer auth: bad signature", "fp", shortID(fp), "err", err)
 		_ = pc.conn.Close()
 		return
@@ -672,6 +848,7 @@ func (s *Server) handlePeerAuth(pc *peerConn, payload []byte) {
 		return
 	}
 	pc.id = fp
+	pc.haveChallenge = false
 	s.markVerified(pc)
 	s.sendPeerHello(pc)
 }
@@ -709,29 +886,22 @@ func (s *Server) peerHeartbeat(pc *peerConn) {
 }
 
 func (s *Server) handlePeerHello(pc *peerConn, payload []byte) {
-	if pc.id == ([32]byte{}) {
+	if pc.id == ([32]byte{}) || !pc.verified.Load() {
 		return
 	}
 	hello, err := wire.ParsePeerHello(payload)
 	if err != nil {
 		return
 	}
-	if !pc.verified.Load() {
-		// Only a relay that verified our signature sends its hello.
-		s.markVerified(pc)
-		s.sendPeerHello(pc)
-	}
-	s.peerMu.Lock()
-	s.topo[pc.id] = topoEntry{
-		ref: wire.PeerRef{
-			ID:         pc.id,
-			DeviceAddr: hello.DeviceAddr,
-			PeerAddr:   hello.PeerAddr,
-			Hops:       1,
-		},
-		expires: time.Now().Add(peerRefTTL),
-	}
-	s.peerMu.Unlock()
+	// The dialer sends its own hello after seeing ours, completing topology
+	// exchange. helloOnce makes this a no-op on the accepting side.
+	s.sendPeerHello(pc)
+	s.rememberPeer(wire.PeerRef{
+		ID:         pc.id,
+		DeviceAddr: hello.DeviceAddr,
+		PeerAddr:   hello.PeerAddr,
+		Hops:       1,
+	})
 }
 
 func (s *Server) handlePeerRef(payload []byte) {
@@ -739,13 +909,22 @@ func (s *Server) handlePeerRef(payload []byte) {
 	if err != nil {
 		return
 	}
-	if ref.ID == s.fpBytes {
+	if ref.ID == ([32]byte{}) || ref.ID == s.fpBytes {
 		return
 	}
-	s.peerMu.Lock()
-	s.topo[ref.ID] = topoEntry{ref: ref, expires: time.Now().Add(peerRefTTL)}
-	s.peerMu.Unlock()
+	s.rememberPeer(ref)
 	s.log.Debug("learned peer", "id", shortID(ref.ID), "peer_addr", ref.PeerAddr, "hops", ref.Hops)
+}
+
+// rememberPeer stores an advertised relay in the bounded topology table.
+func (s *Server) rememberPeer(ref wire.PeerRef) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+
+	if _, ok := s.topo[ref.ID]; !ok && len(s.topo) >= maxTopoEntries {
+		return
+	}
+	s.topo[ref.ID] = topoEntry{ref: ref, expires: time.Now().Add(peerRefTTL)}
 }
 
 func (s *Server) peersExcept(exclude route.Side) []*peerConn {
@@ -762,12 +941,6 @@ func (s *Server) peersExcept(exclude route.Side) []*peerConn {
 	return out
 }
 
-func (s *Server) broadcastPeers(exclude route.Side, packet []byte) {
-	for _, p := range s.peersExcept(exclude) {
-		_ = p.Send(packet)
-	}
-}
-
 // -------------------------------------------------------------- devices ----
 
 func (s *Server) handleDevice(c net.Conn) {
@@ -780,13 +953,19 @@ func (s *Server) handleDevice(c net.Conn) {
 
 	dc := registry.NewConn(c)
 	s.addConn(dc)
+
+	var device [id.Size]byte
+	var lastReg wire.Register
+	haveReg := false
+	registered := false
 	defer func() {
+		// A closed connection must stop being advertised immediately, not
+		// after the registration TTL expires.
+		s.reg.Remove(device, dc)
 		s.removeConn(dc)
 		_ = c.Close()
 	}()
 
-	var device [id.Size]byte
-	registered := false
 	idle := s.cfg.IdleTimeout()
 	buf := make([]byte, wire.MaxPacket+1)
 
@@ -813,15 +992,29 @@ func (s *Server) handleDevice(c net.Conn) {
 
 		switch h.Type {
 		case wire.TypeRegister:
-			dev, ok := s.handleRegister(dc, h, buf[:n])
+			reg, ok := s.handleRegister(dc, h, buf[:n], device, registered)
 			if !ok {
 				return
 			}
-			device = dev
+			device = reg.DeviceID
+			lastReg = *reg
+			haveReg = true
 			registered = true
 		case wire.TypeKeepalive:
 			if registered {
-				s.reg.Touch(device, dc)
+				if !s.reg.Touch(device, dc) && haveReg {
+					// The entry can be collected while the connection is
+					// still alive (register TTL is shorter than idle
+					// timeout). Rebuild it from the identity this connection
+					// already proved, but never displace another connection.
+					s.reg.Refresh(&registry.Entry{
+						Device: device,
+						EdPub:  lastReg.EdPub,
+						XPub:   lastReg.XPub,
+						Conn:   dc,
+						Remote: dc.RemoteAddr().String(),
+					})
+				}
 			}
 		case wire.TypeLookup:
 			if registered {
@@ -831,36 +1024,46 @@ func (s *Server) handleDevice(c net.Conn) {
 			if registered {
 				s.handleOpen(side, h, wire.Payload(buf[:n]))
 			}
-		case wire.TypeOpenAck, wire.TypeData, wire.TypeReject:
+		case wire.TypeOpenAck, wire.TypeData:
 			if registered {
 				s.forward(side, h.ID, buf[:n])
+			}
+		case wire.TypeReject:
+			if registered {
+				s.handleReject(side, h.ID, buf[:n])
 			}
 		}
 	}
 }
 
-func (s *Server) handleRegister(dc *registry.Conn, h wire.Header, packet []byte) ([id.Size]byte, bool) {
-	var zero [id.Size]byte
+func (s *Server) handleRegister(dc *registry.Conn, h wire.Header, packet []byte,
+	bound [id.Size]byte, registered bool) (*wire.Register, bool) {
 
 	reg, err := wire.ParseRegister(wire.Payload(packet))
 	if err != nil {
 		s.log.Debug("bad register", "err", err)
-		return zero, false
+		return nil, false
+	}
+	// One connection is one identity. Otherwise a single connection could
+	// register unlimited identities and bloat the online table.
+	if registered && reg.DeviceID != bound {
+		s.log.Debug("register: identity change on bound connection")
+		return nil, false
 	}
 
 	pub := ed25519.PublicKey(reg.EdPub[:])
 	derived, err := id.FromEd25519(pub)
 	if err != nil || derived != reg.DeviceID {
 		s.log.Debug("register device id mismatch")
-		return zero, false
+		return nil, false
 	}
 	if !ed25519.Verify(pub, reg.SignedData(), reg.Sig[:]) {
 		s.log.Debug("register signature invalid", "device", id.Encode(derived))
-		return zero, false
+		return nil, false
 	}
 	if skew := time.Since(time.Unix(reg.TS, 0)); skew > maxClockSkew || skew < -maxClockSkew {
 		s.log.Debug("register timestamp out of range")
-		return zero, false
+		return nil, false
 	}
 
 	dc.SetDevice(reg.DeviceID)
@@ -876,16 +1079,29 @@ func (s *Server) handleRegister(dc *registry.Conn, h wire.Header, packet []byte)
 		_ = old.Close()
 	}
 
+	ttl := s.cfg.RegisterTTL() / time.Second
+	if ttl > 0xffff {
+		ttl = 0xffff
+	}
 	reply, err := wire.Build(wire.TypeRegistered, h.ID, 0,
-		wire.Registered{TTL: uint16(s.cfg.RegisterTTL() / time.Second)}.Marshal())
+		wire.Registered{TTL: uint16(ttl)}.Marshal())
 	if err == nil {
 		_ = dc.WritePacket(reply)
 	}
 	s.log.Debug("registered", "device", id.Encode(reg.DeviceID), "remote", dc.RemoteAddr())
-	return reg.DeviceID, true
+	return reg, true
 }
 
 // -------------------------------------------------------------- routing ----
+
+// clampLookupTTL enforces the single relay hop this federation version
+// supports, regardless of what the packet claims.
+func clampLookupTTL(ttl uint8) uint8 {
+	if ttl > maxLookupTTL {
+		return maxLookupTTL
+	}
+	return ttl
+}
 
 func (s *Server) handleLookup(from route.Side, h wire.Header, payload []byte) {
 	lookup, err := wire.ParseLookup(payload)
@@ -894,51 +1110,151 @@ func (s *Server) handleLookup(from route.Side, h wire.Header, payload []byte) {
 	}
 
 	if _, ok := s.reg.Get(lookup.Target); ok {
-		s.routes.Install(h.ID, from, route.DeviceSide(lookup.Target))
-		s.sendFound(from, h.ID, lookup)
+		if s.routes.Install(h.ID, from, route.DeviceSide(lookup.Target)) {
+			s.sendFound(from, h.ID, lookup)
+		}
 		return
 	}
 
-	if h.TTL > 0 && len(s.peersExcept(from)) > 0 {
-		s.peerMu.Lock()
-		s.pending[h.ID] = &pendingLookup{
-			upstream: from,
-			expires:  time.Now().Add(lookupTimeout),
+	// Never trust the hop limit supplied by the network: a single forged
+	// TTL=255 query would otherwise multiply on every federation link.
+	ttl := clampLookupTTL(h.TTL)
+	peers := s.peersExcept(from)
+	if ttl > 0 && len(peers) > 0 {
+		if !s.addPending(h.ID, from, lookup, peers) {
+			s.sendNotFound(from, h.ID, lookup)
+			return
 		}
-		s.peerMu.Unlock()
 
-		pkt, err := wire.BuildTTL(wire.TypeLookup, h.ID, h.Seq, h.TTL-1, payload)
+		pkt, err := wire.BuildTTL(wire.TypeLookup, h.ID, h.Seq, ttl-1, payload)
 		if err != nil {
 			return
 		}
-		s.broadcastPeers(from, pkt)
+		for _, p := range peers {
+			_ = p.Send(pkt)
+		}
 		return
 	}
 
 	s.sendNotFound(from, h.ID, lookup)
 }
 
-func (s *Server) handleLookupReply(from route.Side, h wire.Header, payload []byte, found bool) {
+// addPending records an in-flight query so a reply can be matched against the
+// exact target, nonce and set of peers it was sent to. It reports false if the
+// table is full.
+func (s *Server) addPending(routeID uint64, upstream route.Side, lookup wire.Lookup,
+	peers []*peerConn) bool {
+
 	s.peerMu.Lock()
-	p, ok := s.pending[h.ID]
-	if ok {
-		delete(s.pending, h.ID)
+	if existing, ok := s.pending[routeID]; ok {
+		// Only the same upstream may refresh its own in-flight query.
+		if existing.upstream != upstream {
+			s.peerMu.Unlock()
+			return false
+		}
+	} else if len(s.pending) >= maxPendingLookups {
+		s.peerMu.Unlock()
+		return false
+	}
+	waiting := make(map[[32]byte]struct{}, len(peers))
+	for _, p := range peers {
+		if p.id != ([32]byte{}) {
+			waiting[p.id] = struct{}{}
+		}
+	}
+	s.pending[routeID] = &pendingLookup{
+		upstream: upstream,
+		target:   lookup.Target,
+		nonce:    lookup.Nonce,
+		expires:  time.Now().Add(lookupTimeout),
+		waiting:  waiting,
 	}
 	s.peerMu.Unlock()
-	if !ok {
+
+	// Guarantee a negative answer even if every peer stays silent.
+	time.AfterFunc(lookupTimeout, func() {
+		s.expirePending(routeID, lookup)
+	})
+	return true
+}
+
+func (s *Server) expirePending(routeID uint64, lookup wire.Lookup) {
+	if s.closed.Load() {
+		return
+	}
+	s.peerMu.Lock()
+	p, ok := s.pending[routeID]
+	if !ok || p.nonce != lookup.Nonce || p.target != lookup.Target {
+		s.peerMu.Unlock()
+		return
+	}
+	upstream := p.upstream
+	delete(s.pending, routeID)
+	s.peerMu.Unlock()
+
+	s.sendNotFound(upstream, routeID, lookup)
+}
+
+func (s *Server) handleLookupReply(from route.Side, h wire.Header, payload []byte, found bool) {
+	if !from.IsPeer {
+		return
+	}
+
+	var nonce [8]byte
+	var target [id.Size]byte
+	if found {
+		f, err := wire.ParseFound(payload)
+		if err != nil {
+			return
+		}
+		nonce, target = f.Nonce, f.Target
+	} else {
+		nf, err := wire.ParseNotFound(payload)
+		if err != nil {
+			return
+		}
+		nonce, target = nf.Nonce, nf.Target
+	}
+
+	s.peerMu.Lock()
+	p, ok := s.pending[h.ID]
+	// A forged reply must not cancel the pending query; only an exact match
+	// from a peer that actually received it does.
+	if !ok || p.nonce != nonce || p.target != target {
+		s.peerMu.Unlock()
+		return
+	}
+	if _, sent := p.waiting[from.Peer]; !sent {
+		s.peerMu.Unlock()
 		return
 	}
 
 	if found {
-		s.routes.Install(h.ID, p.upstream, from)
+		upstream := p.upstream
+		delete(s.pending, h.ID)
+		s.peerMu.Unlock()
+
+		if !s.routes.Install(h.ID, upstream, from) {
+			return
+		}
 		if pkt, err := wire.Build(wire.TypeFound, h.ID, h.Seq, payload); err == nil {
-			s.sendTo(p.upstream, pkt)
+			s.sendTo(upstream, pkt)
 		}
 		return
 	}
 
+	// A negative answer only completes the query when every peer has missed.
+	delete(p.waiting, from.Peer)
+	if len(p.waiting) > 0 {
+		s.peerMu.Unlock()
+		return
+	}
+	upstream := p.upstream
+	delete(s.pending, h.ID)
+	s.peerMu.Unlock()
+
 	if pkt, err := wire.Build(wire.TypeNotFound, h.ID, h.Seq, payload); err == nil {
-		s.sendTo(p.upstream, pkt)
+		s.sendTo(upstream, pkt)
 	}
 }
 
@@ -968,7 +1284,9 @@ func (s *Server) handleOpen(from route.Side, h wire.Header, payload []byte) {
 	}
 
 	if _, ok := s.reg.Get(open.Target); ok {
-		s.routes.Install(h.ID, from, route.DeviceSide(open.Target))
+		if !s.routes.Install(h.ID, from, route.DeviceSide(open.Target)) {
+			return
+		}
 		s.sendTo(route.DeviceSide(open.Target), rebuild(h, payload))
 		return
 	}
@@ -978,12 +1296,23 @@ func (s *Server) handleOpen(from route.Side, h wire.Header, payload []byte) {
 	}
 }
 
-func (s *Server) forward(from route.Side, routeID uint64, packet []byte) {
+// forward returns true when the packet belonged to a live route and was sent.
+func (s *Server) forward(from route.Side, routeID uint64, packet []byte) bool {
 	to, ok := s.routes.Other(routeID, from)
 	if !ok {
-		return
+		return false
 	}
 	s.sendTo(to, packet)
+	return true
+}
+
+// handleReject forwards a session teardown and drops the route afterwards, as
+// described by the protocol. Removing only on a successful forward keeps an
+// unrelated route from being deleted with a guessed identifier.
+func (s *Server) handleReject(from route.Side, routeID uint64, packet []byte) {
+	if s.forward(from, routeID, packet) {
+		s.routes.Remove(routeID)
+	}
 }
 
 func (s *Server) sendTo(to route.Side, packet []byte) {

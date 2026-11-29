@@ -40,24 +40,51 @@ type Table struct {
 	mu  sync.Mutex
 	m   map[uint64]*Entry
 	ttl time.Duration
+	max int
 	now func() time.Time
 }
 
 // New creates a table whose entries live for ttl after the last use.
-func New(ttl time.Duration) *Table {
+// maxEntries bounds the table size; values <= 0 mean unbounded.
+func New(ttl time.Duration, maxEntries int) *Table {
 	return &Table{
 		m:   make(map[uint64]*Entry),
 		ttl: ttl,
+		max: maxEntries,
 		now: time.Now,
 	}
 }
 
-// Install creates or refreshes the route between a and b.
-func (t *Table) Install(routeID uint64, a, b Side) {
+// Install creates or refreshes the route between a and b. It reports false when
+// the identifier is already pinned to a different pair or when the table is
+// full, so a stale or forged message cannot silently re-point a live session.
+func (t *Table) Install(routeID uint64, a, b Side) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.m[routeID] = &Entry{A: a, B: b, Expires: t.now().Add(t.ttl)}
+	now := t.now()
+	if e, ok := t.m[routeID]; ok {
+		if !now.After(e.Expires) {
+			if !samePair(e, a, b) {
+				return false
+			}
+		} else {
+			delete(t.m, routeID)
+		}
+	}
+	if t.max > 0 && len(t.m) >= t.max {
+		t.expireLocked(now)
+		if len(t.m) >= t.max {
+			return false
+		}
+	}
+
+	t.m[routeID] = &Entry{A: a, B: b, Expires: now.Add(t.ttl)}
+	return true
+}
+
+func samePair(e *Entry, a, b Side) bool {
+	return (e.A == a && e.B == b) || (e.A == b && e.B == a)
 }
 
 // Other returns the peer of from on the route and refreshes its expiry.
@@ -107,8 +134,11 @@ func (t *Table) Len() int {
 func (t *Table) GC() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.expireLocked(t.now())
+}
 
-	now := t.now()
+// expireLocked drops expired entries. Callers must hold t.mu.
+func (t *Table) expireLocked(now time.Time) int {
 	removed := 0
 	for id, e := range t.m {
 		if now.After(e.Expires) {
